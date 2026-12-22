@@ -5,8 +5,28 @@ const minimal = {
   DATABASE_URL: 'postgres://u:p@localhost:5432/db',
   REDIS_URL: 'redis://localhost:6379',
   KEY_HASH_PEPPER: 'x'.repeat(32),
+  // A test-only key: base64 of 32 bytes.
+  PII_VAULT_KEY: Buffer.alloc(32, 7).toString('base64'),
   ENABLE_MOCK_PROVIDER: 'true',
 };
+
+describe('gateway env: PII vault key', () => {
+  it('accepts base64 of exactly 32 bytes, and samples 10% of previews by default', () => {
+    const env = loadGatewayEnv(minimal);
+    expect(Buffer.from(env.PII_VAULT_KEY, 'base64')).toHaveLength(32);
+    expect(env.TRACE_PREVIEW_SAMPLE_RATE).toBe(0.1);
+  });
+
+  it.each([
+    ['missing', undefined],
+    ['empty', ''],
+    ['31 bytes', Buffer.alloc(31, 7).toString('base64')],
+    ['33 bytes', Buffer.alloc(33, 7).toString('base64')],
+    ['not base64', '!'.repeat(44)],
+  ])('refuses to start when it is %s', (_label, value) => {
+    expect(() => loadGatewayEnv({ ...minimal, PII_VAULT_KEY: value })).toThrow(/PII_VAULT_KEY/);
+  });
+});
 
 describe('gateway env: output caps', () => {
   it('defaults to a 4,096-token cap and no per-model overrides', () => {

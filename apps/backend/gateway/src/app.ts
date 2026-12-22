@@ -8,6 +8,8 @@ import type { BudgetStore } from './billing/budget-store';
 import { LocalRateLimiter } from './billing/local-rate-limiter';
 import { errorHandler, notFound } from './common/middlewares/error-handler';
 import { requestContext } from './common/middlewares/request-context';
+import type { Guardrails } from './guardrails/guardrails';
+import type { PiiGuard } from './guardrails/pii/pii-guard';
 import { requireApiKey } from './modules/auth/auth.middleware';
 import type { AuthService } from './modules/auth/auth.service';
 import { ChatController } from './modules/chat/chat.controller';
@@ -16,6 +18,9 @@ import type { RoutingHeaderOptions } from './modules/chat/chat.headers';
 import type { ChatService } from './modules/chat/chat.service';
 import { healthRoutes, type ReadinessCheck } from './modules/health/health.routes';
 import { modelsRoutes } from './modules/models/models.routes';
+import { PiiController } from './modules/pii/pii.controller';
+import { piiRoutes } from './modules/pii/pii.routes';
+import type { PreviewSampler } from './tracing/preview-sampler';
 import { buildTraceEvent } from './tracing/trace-builder';
 import type { TraceSink } from './tracing/trace-publisher';
 import './shared/types/express.d';
@@ -36,10 +41,22 @@ export interface GatewayDeps {
   trustProxyHops?: number;
   /** Where each chat request's trace goes (§10.3); none = no tracing. */
   traces?: TraceSink;
+  /** Blocked topics, PII and the JSON-schema check (§8). */
+  guardrails: Guardrails;
+  /** The PII vault side of the guardrails, for the restore API. */
+  piiGuard: PiiGuard;
+  /** Which traces keep content previews (§10.5); none = no previews. */
+  previewSampler?: PreviewSampler;
 }
 
-/** The traced endpoint: every request to it, whatever its outcome (§10.1). */
-const TRACED_PATH = '/v1/chat/completions';
+/**
+ * Traced endpoints: every request to them, whatever its outcome (§10.1).
+ * Restore-API calls are traced for the PII restore audit only.
+ */
+const TRACED_PATHS = new Map([
+  ['/v1/chat/completions', 'chat'],
+  ['/v1/pii/restore', 'pii_restore'],
+] as const);
 
 /**
  * Builds the Express app from its dependencies. No I/O happens here, so tests
@@ -56,13 +73,17 @@ export function createApp(deps: GatewayDeps): Express {
     requestContext(logger, {
       ...(traces && {
         onFinalized: (req, res, end) => {
-          if (req.method !== 'POST' || req.ctx.path !== TRACED_PATH) return;
+          const kind = TRACED_PATHS.get(req.ctx.path as never);
+          if (req.method !== 'POST' || !kind) return;
+          const sampler = deps.previewSampler;
           const built = buildTraceEvent({
             ctx: req.ctx,
             auth: req.auth,
             httpStatus: res.statusCode,
             headersSent: res.headersSent,
             end,
+            kind,
+            ...(sampler && { keepPreviews: (event) => sampler.keep(event) }),
           });
           if (built.ok) traces.publish(built.event);
           // A bug, never the client's fault: keep the details, drop the trace.
@@ -84,7 +105,7 @@ export function createApp(deps: GatewayDeps): Express {
   v1.use(express.json({ limit: '1mb' }));
   v1.use(
     chatRoutes(
-      new ChatController(deps.chatService, deps.logger, deps.routingHeaders),
+      new ChatController(deps.chatService, deps.logger, deps.routingHeaders, deps.guardrails),
       auth,
       admission({
         store: deps.budgetStore,
@@ -95,6 +116,7 @@ export function createApp(deps: GatewayDeps): Express {
     ),
   );
   v1.use(modelsRoutes(deps.registry, auth));
+  v1.use(piiRoutes(new PiiController(deps.piiGuard), auth));
   app.use('/v1', v1);
 
   app.use(notFound);

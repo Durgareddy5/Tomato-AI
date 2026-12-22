@@ -41,17 +41,22 @@ function isJson(text: string): boolean {
 
 /**
  * Collects what a stream sent: the text (for a token estimate when the
- * provider's usage never arrives) and each tool call's arguments, joined
- * per index (for truncation).
+ * provider's usage never arrives), the message content alone (for the
+ * JSON-schema check) and each tool call's arguments, joined per index (for
+ * truncation).
  */
 export class StreamRecorder {
   private readonly parts: string[] = [];
+  private readonly contentParts: string[] = [];
   private readonly toolArgs = new Map<number, string>();
 
   record(chunk: ChatCompletionChunk): void {
     const delta = chunk.choices[0]?.delta;
     if (!delta) return;
-    if (delta.content) this.parts.push(delta.content);
+    if (delta.content) {
+      this.parts.push(delta.content);
+      this.contentParts.push(delta.content);
+    }
     for (const tc of delta.tool_calls ?? []) {
       if (tc.function?.name) this.parts.push(tc.function.name);
       if (tc.function?.arguments) {
@@ -63,6 +68,11 @@ export class StreamRecorder {
 
   text(): string {
     return this.parts.join('');
+  }
+
+  /** The message content alone (what a JSON response format applies to). */
+  content(): string {
+    return this.contentParts.join('');
   }
 
   toolArguments(): string[] {

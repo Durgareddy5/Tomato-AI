@@ -54,6 +54,7 @@ export class AuthService {
       teamName: record.teamName,
       rpm: record.rpm,
       budgets: record.budgets,
+      guardrails: record.guardrails,
     };
   }
 

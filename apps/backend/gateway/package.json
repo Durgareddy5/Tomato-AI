@@ -14,6 +14,7 @@
     "@tomato/db": "workspace:*",
     "@tomato/observability": "workspace:*",
     "@tomato/providers": "workspace:*",
+    "ajv": "^8.20.0",
     "express": "^5.3.0",
     "helmet": "^9.0.0",
     "ioredis": "^6.2.0",

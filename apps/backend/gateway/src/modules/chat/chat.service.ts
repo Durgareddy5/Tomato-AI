@@ -1,4 +1,4 @@
-import { Errors } from '@tomato/core';
+import { costOf, Errors, toMicroInr } from '@tomato/core';
 import {
   ProviderError,
   type CallContext,
@@ -8,16 +8,20 @@ import {
   type ModelSpec,
   type ProviderRegistry,
   type ProviderStream,
+  type Usage,
 } from '@tomato/providers';
 import {
   planAffordable,
   type AffordableAttempt,
   type CapSource,
 } from '../../billing/affordability';
+import { tokensFromUsage } from '../../billing/billing-session';
 import { BudgetExceededError } from '../../billing/budget-errors';
+import { estimateTokens } from '../../billing/estimate';
 import { inputTokenUpperBound } from '../../billing/input-bound';
 import type { OutputCaps } from '../../billing/output-caps';
-import type { PricingStore } from '../../billing/pricing-store';
+import type { PriceVersion, PricingStore } from '../../billing/pricing-store';
+import { repairInstruction } from '../../guardrails/json-schema/json-output';
 import type { RequestContext } from '../../common/middlewares/request-context';
 import { modelKey, type HealthStore, type ModelStatus } from '../../resilience/breaker-store';
 import {
@@ -45,7 +49,13 @@ export interface Served<T> extends FailoverSuccess<T> {
   /** The output cap sent upstream for the model that answered. */
   maxTokens: number;
   capSource: CapSource;
+  /** The price the answer is charged at (fixed when it was routed). */
+  price: PriceVersion;
 }
+
+export type RepairResult =
+  | { outcome: 'attempted'; completion: ChatCompletion }
+  | { outcome: 'failed' | 'skipped_budget' | 'not_possible' };
 
 export interface ChatServiceDeps {
   registry: ProviderRegistry;
@@ -109,6 +119,85 @@ export class ChatService {
     });
     ctx.timings.provider_ttft = ctx.timings.failover ?? 0;
     return served;
+  }
+
+  /**
+   * The one JSON-schema repair attempt (§8.4): the same model, the same
+   * price, the conversation plus its invalid answer plus the problems found.
+   *
+   * Budget: one reservation per request, sized absolutely, so before the
+   * repair it is set to the first answer's actual cost plus the repair's
+   * upper bound. If that does not fit, there is no repair (the team's
+   * budget is never overspent for it). Both calls are charged together, as
+   * one ledger row: their usage is summed, at the same price.
+   *
+   * `request` is what went upstream the first time (PII tokenized).
+   */
+  async repairJson(
+    served: Served<{ completion: ChatCompletion }>,
+    request: ChatRequest,
+    errors: readonly string[],
+    call: CallContext,
+    ctx: RequestContext,
+  ): Promise<RepairResult> {
+    const billing = ctx.billing;
+    if (!billing) throw new Error('the admission middleware must run before ChatService');
+    const { spec } = served;
+    const previous = served.value.completion;
+    const first = tokensFromUsage(previous.usage);
+    if (!first) return { outcome: 'not_possible' }; // the first cost is unknown: cannot size the budget
+
+    const repairRequest: ChatRequest = {
+      ...withCap(request, served),
+      messages: [
+        ...request.messages,
+        { role: 'assistant', content: previous.choices[0]?.message.content ?? '' },
+        { role: 'user', content: repairInstruction(errors) },
+      ],
+    };
+    const price = served.price.price;
+    const afford = planAffordable({
+      candidates: [spec],
+      request: repairRequest,
+      inputTokens: inputTokenUpperBound(repairRequest),
+      headroom: billing.admission.headroom,
+      caps: this.deps.caps,
+      priceOf: () => price,
+    });
+    const attempt = afford.attempts[0];
+    if (!attempt) return { outcome: 'skipped_budget' };
+    try {
+      const fits = await billing.reserve(
+        {
+          ...attempt,
+          reserveMicroInr: toMicroInr(costOf(price, first).inrUnits) + attempt.reserveMicroInr,
+          reserveTokens: first.promptTokens + first.completionTokens + attempt.reserveTokens,
+        },
+        spec,
+      );
+      if (!fits) return { outcome: 'skipped_budget' };
+    } catch {
+      return { outcome: 'skipped_budget' }; // the budget cannot be checked: no unchecked spend
+    }
+
+    const t = performance.now();
+    try {
+      const { completion: repaired } = await this.adapterFor(spec).complete(
+        spec,
+        withCap(repairRequest, attempt),
+        call,
+      );
+      ctx.outcome.usage = await addUsage(previous.usage, repaired, repairRequest);
+      ctx.outcome.finishReason = repaired.choices[0]?.finish_reason ?? null;
+      return { outcome: 'attempted', completion: repaired };
+    } catch {
+      return { outcome: 'failed' }; // the first answer still goes back, flagged invalid
+    } finally {
+      const ms = performance.now() - t;
+      ctx.timings.repair = ms;
+      // Provider time, not gateway overhead.
+      ctx.timings.provider = (ctx.timings.provider ?? 0) + ms;
+    }
   }
 
   /** A stream that failed after its first chunk still says something about the model's health. */
@@ -203,14 +292,21 @@ export class ChatService {
         attempt(spec, c, withCap(req, capFor.get(spec.id)!)),
       );
       const cap = capFor.get(served.spec.id)!;
-      billing.served(served.spec, pricing.priceAt(served.spec, nowMs), withCap(req, cap));
+      const price = pricing.priceAt(served.spec, nowMs);
+      billing.served(served.spec, price, withCap(req, cap));
       Object.assign(ctx.outcome, {
         provider: served.spec.provider,
         model: served.spec.id,
         fallback: served.fallbackUsed,
         maxTokens: { value: cap.maxTokens, source: cap.capSource },
       });
-      return { ...served, plan: budgetPlan, maxTokens: cap.maxTokens, capSource: cap.capSource };
+      return {
+        ...served,
+        plan: budgetPlan,
+        maxTokens: cap.maxTokens,
+        capSource: cap.capSource,
+        price,
+      };
     } catch (error) {
       if (error instanceof ProvidersRateLimitedError) {
         ctx.outcome.providersRateLimited = {
@@ -237,8 +333,41 @@ export class ChatService {
  * our default / lowered cap as max_completion_tokens (§7.2). Every attempt
  * then has an output bound, so its reservation is an upper bound.
  */
-function withCap(req: ChatRequest, cap: AffordableAttempt): ChatRequest {
+function withCap(
+  req: ChatRequest,
+  cap: Pick<AffordableAttempt, 'capSource' | 'maxTokens'>,
+): ChatRequest {
   return cap.capSource === 'client' ? req : { ...req, max_completion_tokens: cap.maxTokens };
+}
+
+/**
+ * Usage of the first answer plus its repair, charged as one. If the repair's
+ * own usage is missing, its tokens are estimated (o200k), never left out.
+ */
+async function addUsage(
+  first: Usage,
+  repaired: ChatCompletion,
+  request: ChatRequest,
+): Promise<Usage> {
+  const second =
+    tokensFromUsage(repaired.usage) ??
+    (await estimateTokens(request, repaired.choices[0]?.message.content ?? ''));
+  const reasoning =
+    (first.completion_tokens_details?.reasoning_tokens ?? 0) +
+    (tokensFromUsage(repaired.usage)
+      ? (repaired.usage.completion_tokens_details?.reasoning_tokens ?? 0)
+      : 0);
+  const prompt = first.prompt_tokens + second.promptTokens;
+  const completion = first.completion_tokens + second.completionTokens;
+  return {
+    prompt_tokens: prompt,
+    completion_tokens: completion,
+    total_tokens: prompt + completion,
+    prompt_tokens_details: {
+      cached_tokens: (first.prompt_tokens_details?.cached_tokens ?? 0) + second.cachedPromptTokens,
+    },
+    ...(reasoning > 0 && { completion_tokens_details: { reasoning_tokens: reasoning } }),
+  };
 }
 
 /** Breaker state + 429 cooldown -> what the router needs to know. */

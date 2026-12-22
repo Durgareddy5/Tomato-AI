@@ -40,7 +40,21 @@ export interface MockLlmOptions {
    * tests fail models differently and watch the gateway's failover.
    */
   modelScenarios: Record<string, MockScenario> | null;
+  /**
+   * In-process tests only (a function cannot travel over /__control): picks
+   * the answer for a request, e.g. echo a token, or return invalid JSON
+   * first and valid JSON on the repair. undefined = the usual answer.
+   */
+  respond: ((request: MockRequest) => MockReply | undefined) | null;
 }
+
+/**
+ * A scripted answer. Streams send it in pieces of `chunkChars` characters
+ * (default 4), so tests can split a token across chunks on purpose.
+ */
+export type MockReply = { chunkChars?: number } & (
+  { content: string } | { toolCall: { name: string; arguments: string } }
+);
 
 export const DEFAULT_MOCK_OPTIONS: MockLlmOptions = {
   firstTokenMs: 200,
@@ -48,9 +62,10 @@ export const DEFAULT_MOCK_OPTIONS: MockLlmOptions = {
   tokens: 30,
   scenario: 'ok',
   modelScenarios: null,
+  respond: null,
 };
 
-interface MockRequest {
+export interface MockRequest {
   model?: string;
   stream?: boolean;
   messages?: Array<{ role?: string; content?: unknown }>;
@@ -147,7 +162,9 @@ export function createMockLlmServer(initial: Partial<MockLlmOptions> = {}): Mock
         break;
     }
 
-    const answer = buildAnswer(body, o.tokens);
+    // typeof: /__control takes JSON, which can set `respond` to anything but a function.
+    const reply = typeof o.respond === 'function' ? o.respond(body) : undefined;
+    const answer = buildAnswer(body, o.tokens, reply);
     const id = `chatcmpl-mock-${stats.requests}`;
     const created = Math.floor(Date.now() / 1000);
 
@@ -199,7 +216,27 @@ export function createMockLlmServer(initial: Partial<MockLlmOptions> = {}): Mock
     await write(chunk({ role: 'assistant', content: '' }, null));
 
     if (answer.toolCall) {
-      await write(chunk({ tool_calls: [{ index: 0, ...answer.toolCall }] }, null));
+      // The first delta names the call; the arguments follow in pieces.
+      const pieces = answer.argPieces ?? [answer.toolCall.function.arguments];
+      const { id: callId, type, function: fn } = answer.toolCall;
+      await write(
+        chunk(
+          {
+            tool_calls: [
+              {
+                index: 0,
+                id: callId,
+                type,
+                function: { name: fn.name, arguments: pieces[0] ?? '' },
+              },
+            ],
+          },
+          null,
+        ),
+      );
+      for (const piece of pieces.slice(1)) {
+        await write(chunk({ tool_calls: [{ index: 0, function: { arguments: piece } }] }, null));
+      }
     } else {
       for (let i = 0; i < answer.words.length && !closed; i++) {
         if (i > 0) await sleep(o.tokenDelayMs);
@@ -248,12 +285,48 @@ export function createMockLlmServer(initial: Partial<MockLlmOptions> = {}): Mock
  * max_completion_tokens (or max_tokens) is cut there with finish_reason
  * "length"; a tool call that does not fit gets its arguments cut mid-JSON.
  */
-function buildAnswer(body: MockRequest, tokens: number) {
+function buildAnswer(body: MockRequest, tokens: number, reply?: MockReply) {
   const cap = body.max_completion_tokens ?? body.max_tokens;
   const messages = body.messages ?? [];
   const promptChars = messages.reduce((n, m) => n + JSON.stringify(m.content ?? '').length, 0);
   const prompt_tokens = Math.max(1, Math.ceil(promptChars / 4));
   const last = messages.at(-1);
+
+  if (reply) {
+    const size = Math.max(1, reply.chunkChars ?? 4);
+    const split = (text: string) => {
+      const out: string[] = [];
+      for (let i = 0; i < text.length; i += size) out.push(text.slice(i, i + size));
+      return out;
+    };
+    const text = 'content' in reply ? reply.content : reply.toolCall.arguments;
+    const pieces = split(text);
+    const usage = {
+      prompt_tokens,
+      completion_tokens: Math.max(1, pieces.length),
+      total_tokens: prompt_tokens + Math.max(1, pieces.length),
+    };
+    if ('content' in reply) {
+      return {
+        words: pieces,
+        toolCall: undefined,
+        argPieces: undefined,
+        finishReason: 'stop' as const,
+        usage,
+      };
+    }
+    return {
+      words: [] as string[],
+      toolCall: {
+        id: `call_mock_${Math.random().toString(36).slice(2, 10)}`,
+        type: 'function' as const,
+        function: { name: reply.toolCall.name, arguments: reply.toolCall.arguments },
+      },
+      argPieces: pieces,
+      finishReason: 'tool_calls' as const,
+      usage,
+    };
+  }
 
   // Call a tool when tools are offered and the model has not just received a tool result.
   const forced = body.tool_choice as { function?: { name?: string } } | string | undefined;
@@ -273,6 +346,7 @@ function buildAnswer(body: MockRequest, tokens: number) {
         type: 'function' as const,
         function: { name, arguments: cut ? '{"order_id": "TMT' : '{}' },
       },
+      argPieces: undefined,
       finishReason: cut ? ('length' as const) : ('tool_calls' as const),
       usage: {
         prompt_tokens,
@@ -287,6 +361,7 @@ function buildAnswer(body: MockRequest, tokens: number) {
   return {
     words,
     toolCall: undefined,
+    argPieces: undefined,
     finishReason: words.length < full.length ? ('length' as const) : ('stop' as const),
     usage: {
       prompt_tokens,

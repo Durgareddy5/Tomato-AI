@@ -175,11 +175,11 @@ A module gets a `dto` file only when it returns API output (e.g. gateway `auth` 
 | 4 | admission | **One** Redis Lua call: the key's sliding-window RPM, release of expired reservations, and the team's budget counters (§7.1–7.2). If Redis is down: per-process RPM, and **503** for teams with a budget (fail closed) | 429 `rate_limit_exceeded` + `Retry-After`; 503 `budget_unavailable` |
 | 5 | budget plan | In memory, after routing (stage 8): which candidates the team can afford, at which output cap. The reservation itself is made per attempt, in stage 9 (§7.2) | 429 `budget_exceeded` (no provider is called) |
 | 5b | prompt render | If the request names a prompt (`name@label` + variables), resolve it from in-memory config, validate the variables, render, apply the version's `config` (§11.1) | 400 `invalid_prompt_variables` / 404 `prompt_not_found` |
-| 6 | guardrails IN | **PII tokenization** (§8), blocked-topic check | 400 `content_policy_violation` |
+| 6 | guardrails IN | **Blocked topics** first (§8.3), then **PII tokenization** (§8.2): a blocked request never writes to the vault. The policy comes with the cached key record (stage 3) | 400 `content_policy_violation` |
 | 7 | semantic cache | Only on routes with `cache_scope` ≠ `none` and no personalization signals: exact hash (Redis), then embedding search (pgvector), with guards (§9) | n/a (hit → stage 10) |
 | 8 | router | Pure function (§6.1–6.2): an explicit catalog model goes first, `auto` or an unknown model resolves by policy; drops ineligible, breaker-OPEN and 429-cooling-down models; ranks by strategy | 400 `no_capable_model` when no model supports the request |
 | 9 | provider call | Failover loop over the candidates (§6.3–6.5). Per attempt: chaos (§6.7), then the **budget reservation** for that model (Lua), then the call | 502 `all_providers_failed`; 429 `providers_rate_limited` + `Retry-After` when every candidate is rate limited by its provider (§6.3); 429 `budget_exceeded` if no reservation fits |
-| 10 | guardrails OUT | JSON-schema validation + 1 repair retry (non-stream); **PII restore** for the calling team (§8) | n/a |
+| 10 | guardrails OUT | **PII restore** for the calling team (§8.2; streams through a look-ahead buffer), then JSON-schema validation + exactly 1 repair (non-stream; a stream is flagged, §8.4) | n/a |
 | 11 | respond | JSON, or OpenAI-format SSE ending in `data: [DONE]` | n/a |
 | — | **The hot path ends here** | | |
 | 12 | **request finalizer** (runs once on `finish`, `close` or error; §10.3) | **Settle** (§7.2) once both the response has ended and the handler has finished: one Lua call charges the actual cost and appends the event to the `usage` stream. Then the cache entry, the trace `XADD`, shadow traffic | Never blocks the client, and never depends on delivery |
@@ -226,7 +226,7 @@ The gateway sits between the application and the provider, so it must pass token
 
 ### 5.2 Hot-path performance budget (overhead p95 < 50 ms)
 
-**Rule: no unnecessary database calls on the hot path.** For a request with no cache: **zero Postgres calls and two Redis round trips** (admission, model health), plus **one per attempt** for a team with a budget (its reservation); about 2–5 ms of overhead.
+**Rule: no unnecessary database calls on the hot path.** For a request with no cache: **zero Postgres calls and two Redis round trips** (admission, model health), plus **one per attempt** for a team with a budget (its reservation), plus **one vault write only when the request contains PII**; about 2–5 ms of overhead.
 
 | Technique | Detail |
 |---|---|
@@ -235,10 +235,10 @@ The gateway sits between the application and the provider, so it must pass token
 | Revocation | Revoking a key (or suspending a team) → commit → `PUBLISH config:changed` → every gateway evicts it **immediately** (measured: same millisecond; integration test asserts < 1 s). Messages carry the key **hash**, never the key. Pub/sub drops messages sent while a subscriber is disconnected, so on every **re**connect the gateway clears its whole auth cache; plus a 60 s TTL as the last safety net |
 | Negative key cache | Unknown key hashes are cached for 60 s (`negkey:*`), so spamming invalid keys can't overload Postgres |
 | Few Redis round trips | One Lua script does the RPM check, releases expired reservations and reads the budget counters; one more reads breaker and cooldown state for every model at once. The reservation is a third, per attempt, because it is sized for the model being tried (§7.2); teams without a budget skip it. Settle runs after the response |
-| PII vault in Redis | Encrypted values with a TTL in Redis; the audit goes to Postgres asynchronously (§8.2) |
+| PII vault in Redis | Encrypted values with a TTL in Redis, one Lua call per request with PII. Restoring needs no read: the model only sees this request's tokens, already known in memory. The audit rides the trace event to Postgres (§8.2) |
 | Warm connection pools | undici keep-alive pools to Gemini and Groq, opened at startup, so no TLS handshake per request |
 | Async logging | pino with an async transport, so logging never blocks the event loop |
-| Precompiled work | PII regexes compiled once; ajv validators compiled and cached by schema hash |
+| Precompiled work | PII regexes compiled once (measured: ~11 µs per KB scanned); a team's blocked topics compiled into one regex, cached with its key record; ajv validators compiled and cached by schema (LRU, 256) |
 | Expensive stages are optional | The embedding call (~25 ms) runs only on cache-enabled routes, after the exact-match Redis check |
 | **Embedding time limit** | The embedding call is the only stage whose p95 can exceed the whole budget (it's a network call, and its tail can pass 80 ms). It gets a hard **30 ms limit**: on timeout the semantic lookup is skipped and the request goes to the provider (fail-open, `cache_decision: bypass:embed_timeout`). The worst-case overhead on cache routes is then capped at about 40 ms |
 | PII look-ahead only when needed | The stream relay buffers a chunk only when it ends with a possible partial PII token (an open `[` with no `]`); every other chunk passes through immediately |
@@ -472,48 +472,58 @@ A plain "check, then charge afterwards" lets 20 simultaneous requests all pass t
 ### 8.1 Detection, precise to avoid over-redaction
 | Type | Rule |
 |---|---|
-| Phone (IN) | Optional `+91`/`0` prefix, starts with 6–9, 10 digits, spaces and dashes allowed |
-| Email | RFC-practical pattern |
-| Aadhaar | 12 digits (spaced or not) **and a valid Verhoeff checksum** |
-| PAN | `AAAAA9999A`, with a valid entity character in the 4th position |
-| Hindi (bonus) | Normalization before matching: Devanagari digits ०–९ → 0–9; **Hindi number words** (शून्य, एक, दो … नौ) → digits; mixed Devanagari and Latin digits. Context words in Hindi (फ़ोन, मोबाइल, नंबर, आधार, पैन) and **Hinglish** ("mera number", "mobile no", "aadhaar card"). A dedicated Hindi and Hinglish test set, with precision and recall reported honestly |
+| Phone (IN) | Optional `+91`/`0` prefix, starts with 6–9, 10 digits, single spaces or dashes allowed between digits. The number inside a UPI handle (`9876543210@ybl`) is found too |
+| Email | RFC-practical pattern (local part, labels, a 2–24 letter TLD); a sentence's full stop is not part of it |
+| Aadhaar | 12 digits starting 2–9, in groups of 4 with one consistent separator (or none), **and a valid Verhoeff checksum**; a 16-digit card number is not one |
+| PAN | `AAAAA9999A` in any case, with a valid holder type in the 4th position (P, C, H, F, A, T, B, L, J, G) |
+| Hindi (bonus, Phase 13) | Normalization before matching: Devanagari digits ०–९ → 0–9; **Hindi number words** (शून्य, एक, दो … नौ) → digits; mixed Devanagari and Latin digits. Context words in Hindi (फ़ोन, मोबाइल, नंबर, आधार, पैन) and **Hinglish** ("mera number", "mobile no", "aadhaar card"). A dedicated Hindi and Hinglish test set, with precision and recall reported honestly |
 
-Order IDs, amounts and dates are **not** PII and are never altered. Tests check this explicitly.
+Order IDs, amounts and dates are **not** PII and are never altered. Tests check this explicitly: a number glued to a word by `-` or `/` (`TMT-9876543210`, `ORD/…`) or after `#` is an identifier; after `₹`, `Rs`, `INR` or `$`, or with a decimal part, it is an amount. Overlapping matches go to the longer one (`9876543210@example.com` is one email). Every pattern is anchored by look-arounds and free of nested quantifiers, so a scan is linear in the text (tested on 200 KB hostile inputs). Code: `gateway/src/guardrails/pii/pii-detector.ts`, `verhoeff.ts`.
 
 ### 8.2 Reversible tokenization: redaction must not destroy business data
 PII is **replaced with tokens, not deleted**. The original values are kept securely and separately, and are restored only for the team that sent them.
 
 ```
 IN:   "Call me on 9876543210 about TMT-1042"
-  →   "Call me on [PHONE_a7f3c9] about TMT-1042"         (sent to provider, logs, traces, cache)
-      vault (Redis): pii:{team}:{scope}:{token} = AES-256-GCM(9876543210), TTL 24h
+  →   "Call me on [PHONE_a7f3c9d2e1] about TMT-1042"     (sent to provider, logs, traces, cache)
+      vault (Redis): pii:{<team>:<scope>}:PHONE_a7f3c9d2e1 = AES-256-GCM(9876543210), TTL 24h
 
-OUT:  tool_calls: send_sms({"phone": "[PHONE_a7f3c9]"})
+OUT:  tool_calls: send_sms({"phone": "[PHONE_a7f3c9d2e1]"})
   →   tool_calls: send_sms({"phone": "9876543210"})       (restored for the calling team only)
 ```
 
 | Property | Implementation |
 |---|---|
-| Separate | Hot-path storage is a dedicated Redis namespace (`pii:*`) that only `gateway/src/pii-vault/` accesses. It's never part of traces or the cache. Keeping it in Redis, not Postgres, keeps database writes off the hot path (§5.2). The restore **audit** is written to Postgres (`pii_restore_audit`) asynchronously |
-| Encrypted | AES-256-GCM per value with a random IV. The key is `PII_VAULT_KEY` from the environment (AWS KMS in production), never in the database |
-| Scoped | Restoring requires a matching `team_id` **and** scope (request or conversation ID). Restoring across teams is impossible |
-| Unguessable | Tokens carry a random suffix and encode nothing about the value |
-| Consistent | The same value gets the same token within a scope, so the model can still reason about it |
-| Time-limited | Redis TTL (default 24 h, configurable per team): entries expire on their own |
-| Fails closed | If the vault can't be written (Redis down), that request uses `mask` mode: raw PII is **never** sent in order to keep a request working |
-| Audited | Every restore is logged with team, scope and token type, never the value |
-| Stream-safe | The SSE relay keeps a small look-ahead buffer, so a token split across chunks (`[PHO` + `NE_a7f3c9]`) is restored correctly |
-| Per-team mode | `pii_mode`: `restore` (default) · `mask` (irreversible) · `tokenize_only` (the client restores through an authorized API call) |
+| Separate | Hot-path storage is a dedicated Redis namespace (`pii:*`) that only `gateway/src/pii-vault/` accesses. It's never part of traces or the cache. Keeping it in Redis, not Postgres, keeps database writes off the hot path (§5.2). Key `pii:{<team>:<scope>}:<TYPE>_<suffix>`: the braces are a Redis Cluster hash tag, so one Lua call can write all of a request's values |
+| Encrypted | AES-256-GCM per value with a fresh random 96-bit IV, and the value's Redis key as additional authenticated data: a ciphertext copied to another team's or scope's key does not decrypt. The key is derived (HKDF) from `PII_VAULT_KEY` (32 bytes, required: the gateway does not start without it; AWS KMS in production), never in the database |
+| Scoped | Restoring requires a matching `team_id` **and** scope: the conversation (`s:<X-Tomato-Session-Id>`) when the client names one, else the request (`r:<request id>`). Restoring across teams is impossible: the team comes from the API key and is part of every key read |
+| Unguessable | The suffix is the first 10 hex characters (40 bits) of an HMAC-SHA-256 of (team, scope, type, value), with a second key derived from `PII_VAULT_KEY`. It reveals nothing about the value and cannot be computed without the key |
+| Consistent | The same value, in any spelling (`+91 98765 43210` and `9876543210`), gets the same token within a scope, also across the turns of a conversation, so the model can still reason about it. A suffix collision (two values, one token name) is detected (the stored entry carries the full HMAC) and that request is masked |
+| Time-limited | Redis TTL (`pii_ttl_s`, default 24 h, 1 min–7 days per team): entries expire on their own; using a value again refreshes its TTL |
+| Fails closed | If the vault can't be written (Redis down: fail-fast, 200 ms), that request uses `mask` mode: raw PII is **never** sent in order to keep a request working. Recorded as `pii_vault: unavailable` (or `collision`) |
+| Audited | Every restore is recorded with team, scope, token type and count, never the value: the counts ride the request's trace event and the trace worker writes `platform.pii_restore_audit` rows (append-only; unique per request and type, so a redelivered event adds nothing) |
+| Stream-safe | Each stream channel (content, and each tool call's arguments) holds back only a tail that could still become a token (an open `[`, at most 19 characters); everything else passes at once. A finish chunk, or the stream's end, flushes it. Tested at every split point (`gateway/src/guardrails/pii/stream-restorer.ts`) |
+| Per-team mode | `pii_mode`: `restore` (default) · `mask` (irreversible, nothing stored) · `tokenize_only` (tokens come back; the client restores them with `POST /v1/pii/restore {text, session_id \| request_id}` and its own key) |
+
+What is tokenized: every message's content (string or text parts, any role) and earlier tool-call arguments; tool definitions and schemas are the team's own code and are left alone. Replacing inside a JSON string keeps it valid, as does restoring: tokens and detected values contain no `"` or `\`. The client sees `X-Tomato-PII: tokens` or `masks` when PII was found. Restoring needs no vault read in the normal case: the model only sees this request's messages, so the tokens it can write are the ones this request created, known in memory; the vault is read only for a token the client itself sent within a conversation.
 
 **Interaction with the cache:** a request or response that contains PII tokens is **personalized by definition** and is never read from or written to the cache (§9). One customer's data can never appear in another customer's response.
 
 **Data minimization in the refund agent:** the customer's identity comes from the authenticated session on the server (`customer_id`), not from chat text. Tools look up real records by `order_id` and `customer_id`, so the model never needs the PII.
 
 ### 8.3 Blocked topics
-Each team has a list. Matching is phrase-based plus embedding similarity to each topic, reusing the embedding already computed for the cache. A match returns 400 `content_policy_violation`.
+Each team has a list (at most 100, set by `POST /api/eval/team` or `PATCH /api/teams/:id/guardrails`). A match returns 400 `content_policy_violation` (`param: messages`, the topic named in the message), before any provider is called or any value is written to the vault; the trace has `status: policy_blocked` and `blocked_topic`.
+- **Phrase matching (now):** the topic's words in order, as whole words, in any case and Unicode form (NFKC), with any punctuation or spacing between them and a plain plural ending: "crypto trading" matches "Crypto-Trading" and "crypto tradings", never "cryptocurrency trading". Works in any script (Hindi topics too). One compiled regex per team, cached with its key record.
+- **Embedding similarity (Phase 8):** added with the semantic cache, reusing the embedding it computes anyway, so it costs no extra provider call.
+- Checked: the users' messages. The system prompt and tool output are the team's own application, not its users.
 
 ### 8.4 JSON-schema output
-For non-streaming requests with `response_format: json_schema`, the response is validated with ajv. If it fails, the validation errors are sent back to the model for **exactly one** repair attempt. If the stream can't be repaired, the failure is flagged in the trace.
+For non-streaming requests with `response_format: json_schema`, the response (after PII restore: what the client gets) is validated with ajv. If it fails, the validation errors are sent back to the model for **exactly one** repair attempt.
+- **The repair:** the same model, at the same price: the conversation as sent upstream (PII tokenized), the invalid answer, and the problems (path + message, at most 10). A JSON syntax error is reported without the parser's excerpt, and any PII left in the messages is masked, because this goes upstream.
+- **Budget:** the one reservation is re-sized to the first answer's actual cost plus the repair's upper bound; if that does not fit, there is no repair (`skipped_budget`) and the team is never overspent. Both calls are charged as one ledger row, their usage summed.
+- **Not a broken answer:** an answer cut by the output cap is `truncated` (§7.2), not invalid, and is not repaired. A schema ajv cannot compile is `unchecked`: a request never fails over a schema we cannot use. Unknown keywords are ignored and formats are not checked (`strict: false`), as OpenAI does.
+- **Streams** cannot be repaired (the answer is already with the client): the result is flagged in the trace (`repair: not_possible`).
+- The client sees `X-Tomato-Schema: valid · repaired · invalid · truncated · unchecked` (non-stream); the trace records `schema_valid` and `repair_used`.
 
 ---
 
@@ -613,10 +623,12 @@ A test (`tracing/traces.http.test.ts`, real HTTP) checks that each of these path
 | Usage | `input_tokens`, `output_tokens`, `cost_inr`, `usage_estimated` |
 | Latency | `latency_ms`, `ttft_ms`, `provider_latency_ms`, `overhead_ms`, **`timings`** (per stage, below) |
 | Cache | `cache_decision` (`hit` · `miss` · `bypass:<reason>`), `cache_write`, `similarity` |
-| Guardrails | `pii_types` (types only, never values), `blocked_topic`, `schema_valid`, `repair_used` |
+| Guardrails | `pii_mode`, `pii_types` (types only, never values), `pii_vault` (not_needed · stored · unavailable · collision), `pii_applied` (none · tokens · masks), `pii_restored` (count), `blocked_topic`, `schema_valid`, `repair_used` |
 | Prompt | `prompt_name`, `prompt_label`, `prompt_version` |
 | Outcome | `status` (success · client_error · auth_error · rate_limited · budget_exceeded · budget_unavailable · providers_rate_limited · policy_blocked · provider_failed · client_aborted · server_error), `http_status`, `error_code`, `stream` |
-| Content | Tokenized and truncated (≈500 characters) prompt and response previews, subject to sampling (10.5). **From Phase 7**, when the PII tokenizer exists: until then traces carry no prompt or response text at all |
+| Content | `prompt_preview` (the last user message) and `response_preview`: the text as it went to and came from the provider (PII tokenized), masked again, then cut to 500 characters, subject to sampling (10.5) |
+
+A `POST /v1/pii/restore` call sends an event of kind `pii_restore`: it carries only the restore counts per type, and the worker turns it into `pii_restore_audit` rows, not a trace row or rollup (it is not a model request).
 
 **Per-stage timing breakdown (`timings`)**, which answers "was the provider slow? did we retry? did the cache step take long?":
 ```json
@@ -664,8 +676,9 @@ session abc · "refund order 12345" · 8.1 s
 
 ### 10.5 Sampling and privacy
 - **Metrics are kept at 100%** (rollups are cheap).
-- **Content previews are sampled:** always kept for errors, fallbacks and slow requests (above p95); about 10% of everything else.
-- Previews are always tokenized (no raw PII). Storing full bodies is opt-in per team.
+- **Content previews are sampled:** always kept for errors, fallbacks and slow requests (provider time above the model's rolling p95, from the latency stats routing already keeps); `TRACE_PREVIEW_SAMPLE_RATE` (default 0.1) of everything else. Sampling decides only the previews: the trace itself is always sent.
+- A team with `store_prompts: false` gets no previews at all (default on).
+- Previews never hold raw PII. They are the provider-side text: the prompt as tokenized for the provider and the response before restore, so they carry tokens (`[PHONE_a7f3c9d2e1]`), which only the team's own key can restore, within their scope and TTL. They are masked again (`[PHONE_REDACTED]`) to catch a value the model made up, and in `mask` mode or for a blocked request (stopped before tokenizing) they hold masks only. Masking happens before cutting, so a value split by the cut is still hidden. Full bodies are never stored (future: opt-in per team, with retention).
 
 ### 10.6 Dashboard (admin UI)
 
@@ -875,8 +888,8 @@ provider_pricing · provider_health_events · audit_logs · pii_restore_audit
 
 | Table | Key columns | Notes |
 |---|---|---|
-| `team_policies` | PK `team_id`, `pii_mode` (restore · mask · tokenize_only), `pii_ttl_s`, `store_prompts`, `cache_enabled`, `default_cache_threshold`, `default_cache_ttl_s` | One row per team |
-| `blocked_topics` | `team_id`, `topic`, `embedding vector(768)` | Child of `team_policies`; embedding for similarity matching (§8.3) |
+| `team_policies` | PK `team_id`, `pii_mode` (restore · mask · tokenize_only, default restore), `pii_ttl_s` (60–604,800, default 86,400), `store_prompts` (default true); the cache columns `cache_enabled`, `default_cache_threshold`, `default_cache_ttl_s` arrive in Phase 8 | One row per team (migration 008); a team without one gets the defaults. Changed by `PATCH /api/teams/:id/guardrails`, audited in `audit_logs`, and reaches gateways through `team.updated` |
+| `blocked_topics` | `team_id`, `topic` (unique per team), `embedding vector(768)` | Child of `team_policies`; the embedding is filled in Phase 8 for similarity matching (§8.3) |
 
 **Routing**
 
@@ -906,7 +919,7 @@ provider_pricing · provider_health_events · audit_logs · pii_restore_audit
 | `prompt_labels` | PK (prompt_id, label), `version_id`, `traffic jsonb` | Promotion = updating one row |
 | `prompt_promotions` | `prompt_id`, `label`, `from_version`, `to_version`, `eval_run_id`, `reason`, `actor`, `at` | Promotion history |
 | `audit_logs` | `actor` (user), `team_id`, `action`, `entity`, `before jsonb`, `after jsonb`, `at` | Every administrative change to members, keys, budgets, policies, prices and prompts |
-| `pii_restore_audit` | `team_id`, `scope`, `token_type`, `at` | Never the value |
+| `pii_restore_audit` | `request_id`, `team_id`, `scope`, `token_type` (PHONE · EMAIL · AADHAAR · PAN), `restored` (> 0), `at`; unique (request_id, token_type); index (team_id, at) | Never the value. Written by the trace worker (§8.2); append-only (a trigger rejects `UPDATE` and `DELETE`) |
 
 **`semantic_cache`** (cache entry metadata and vector in one row; once vectors move to Qdrant, the row keeps the metadata plus the Qdrant point ID): `team_id`, `scope`, `user_id`, `fingerprint bytea`, `query_text` (tokenized), `embedding vector(768)`, `response jsonb`, `model`, `hits`, `created_at`, `expires_at`.
 - Indexes: B-tree `(team_id, fingerprint, expires_at)` and HNSW on `embedding` (cosine).
@@ -934,7 +947,7 @@ Migration 006. Written only by the trace worker, from the `traces` stream.
 
 | Table | Design |
 |---|---|
-| `traces` | **One row per gateway request**, PK `(request_id, created_at)`; partitioned by UTC day on `created_at` (arrival time). Fields from §10.1: W3C ids (checked as lowercase hex), `client_request_id`, team, key prefix, status (the same list as `TRACE_STATUSES` in `@tomato/core`, kept in step by a test), routing, `attempt_count`, `skipped jsonb`, `chaos`, the output cap, tokens, `cost_inr numeric(28,16)` (the ledger's exact figure), latency / TTFT / provider / overhead ms, `timings jsonb`. Indexes: `(created_at)`, `(team_id, created_at)`, `(status, created_at)`, `(trace_id)` for waterfalls, `(session_id)` |
+| `traces` | **One row per gateway request**, PK `(request_id, created_at)`; partitioned by UTC day on `created_at` (arrival time). Fields from §10.1: W3C ids (checked as lowercase hex), `client_request_id`, team, key prefix, status (the same list as `TRACE_STATUSES` in `@tomato/core`, kept in step by a test), routing, `attempt_count`, `skipped jsonb`, `chaos`, the output cap, tokens, `cost_inr numeric(28,16)` (the ledger's exact figure), latency / TTFT / provider / overhead ms, `timings jsonb`, and the guardrail fields (migration 009: `pii_mode`, `pii_types text[]`, `pii_vault`, `pii_applied`, `pii_restored`, `blocked_topic`, `schema_valid`, `repair_used`, `prompt_preview`, `response_preview`). Indexes: `(created_at)`, `(team_id, created_at)`, `(status, created_at)`, `(trace_id)` for waterfalls, `(session_id)` |
 | `trace_attempts` | One row per provider attempt: `request_id`, `created_at` (the trace's, so the same partition), `attempt_no`, `team_id`, `provider`, `model`, `outcome` (ok · chaos · budget · error kind), `http_status`, `retry_after_ms`, `duration_ms`, `retry`; partitioned by day; index `(provider, model, created_at)`. A provider's **real** error rate must include failed attempts that a fallback rescued; those never show as the trace's provider |
 | `trace_spans` | The agent's own spans (Phase 10): `trace_id`, `span_id`, `parent_span_id`, `created_at` (start), `session_id`, `team_id`, `name`, `kind` (agent · tool), `status`, `duration_ms`, `attrs jsonb`; partitioned by day. The agent's LLM calls are **not** repeated here: each is a gateway request with its own `traces` row in the same trace. A waterfall is `traces` + `trace_spans` of one `trace_id` |
 | `metrics_rollup_1m` | PK `(minute, team_id, provider, model, route)`, all NOT NULL: `''` = none, and the nil UUID is the "team" of requests that failed authentication. Counters: requests, successes, 4xx (except 429), 429, 5xx, client aborts, fallbacks, streams, estimated usage, tokens, `cost_inr`, latency sum; histograms `latency_hist`, `ttft_hist`, `overhead_hist` (`integer[164]`, §10.4) |
@@ -977,7 +990,7 @@ customers ──< orders ──< refunds (unique order_id)
 | `cool:{provider}:{model}` | String | 429 cooldown (`Retry-After`, else the configured default); its PTTL gives the time left, used for the client's `Retry-After` | 1–60 s |
 | `lat:{provider}:{model}:{ttft\|total}` | List (latest 200) | p50 for the `fastest` strategy | 1 h |
 | `cache:x:{hash}` | String | Exact-match cache | Route TTL |
-| `pii:{team}:{scope}:{token}` | String (AES-GCM ciphertext) | PII vault | 24 h |
+| `pii:{<team>:<scope>}:<token>` | String (HMAC fingerprint + AES-GCM ciphertext) | PII vault; the braces are a hash tag, so one request's keys share a slot | `pii_ttl_s` (24 h) |
 | `idem:{team}:{key}` | String (response or in-flight marker) | `Idempotency-Key` | 24 h |
 | `negkey:{hash}` | String | Negative cache for invalid keys | 60 s |
 | `traces` | Stream (field `e`: versioned JSON trace event, `@tomato/core` `trace-events.ts`), consumer group `trace-workers` | One event per gateway request → `obs.traces` / `trace_attempts` / rollups. May be dropped under pressure: observability, not money | MAXLEN ~1e6 (gateway); deleted after commit (worker) |
@@ -1193,8 +1206,13 @@ Lets external AI agents interact with the platform through MCP tools.
 - There's no provider switch once a stream has started.
 - ₹ figures on the free tier are computed from list prices.
 - The semantic cache *minimizes* wrong answers through opt-in scopes, read-side skips and write-time checks; it can't mathematically guarantee there are none. Pattern-based personalization detection can miss unusual phrasings, which is why caching defaults to off per route.
-- Topic blocking can be evaded by heavy rephrasing.
-- Hindi PII detection is pattern-based.
+- **Guardrails:**
+  - Topic blocking can be evaded by heavy rephrasing until embedding similarity arrives (Phase 8).
+  - A phone number glued to a word without a separator rule (`Mob-9876543210`, `mob9876543210`) is not detected: the same shape as an order id, and precision was chosen over recall (§8.1). Hindi PII detection (Phase 13) is pattern-based.
+  - `POST /v1/pii/restore` is authenticated and scoped but not rate-limited or metered.
+  - JSON-schema `format` keywords are not checked, and a client schema's own `pattern` regexes run as given: a pathological pattern could stall a gateway process (production: a regex engine with linear time, such as RE2, or validation in a worker thread).
+  - The restore audit rides the trace event, so under the pressure that drops traces (§10.3) an audit row can be lost too; the restore itself is unaffected.
+  - The JSON repair is skipped when the budget cannot cover it (`skipped_budget`); if a provider reports no usage for it, its tokens are estimated.
 - No Prometheus `/metrics` endpoint yet (future scope, §10.7): live metrics come from our dashboard and the analytics API.
 - The G2 load test uses the mock provider by design. The embedding latency is reported separately.
 - **Budgets:**

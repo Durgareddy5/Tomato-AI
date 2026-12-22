@@ -3,7 +3,9 @@ import {
   formatDecimal,
   INR_COST_SCALE,
   parseDecimal,
+  PII_TYPES,
   recordLatency,
+  type SchemaResult,
   type TraceEvent,
 } from '@tomato/core';
 
@@ -107,7 +109,55 @@ const TRACE_COLUMNS: ReadonlyArray<readonly [string, (e: TraceEvent) => unknown]
   ['provider_ms', (e) => e.providerMs ?? null],
   ['overhead_ms', (e) => e.overheadMs ?? null],
   ['timings', (e) => JSON.stringify(e.timings)],
+  ['pii_mode', (e) => e.guardrails?.piiMode ?? null],
+  ['pii_types', (e) => (e.guardrails?.piiTypes?.length ? e.guardrails.piiTypes : null)],
+  ['pii_vault', (e) => e.guardrails?.piiVault ?? null],
+  ['pii_applied', (e) => e.guardrails?.piiApplied ?? null],
+  ['pii_restored', (e) => (e.guardrails?.piiMode ? restoredTotal(e) : null)],
+  ['blocked_topic', (e) => e.guardrails?.blockedTopic ?? null],
+  ['schema_valid', (e) => schemaValid(e.guardrails?.schemaResult)],
+  ['repair_used', (e) => repairUsed(e)],
+  ['prompt_preview', (e) => e.previews?.prompt ?? null],
+  ['response_preview', (e) => e.previews?.response ?? null],
 ];
+
+const restoredTotal = (e: TraceEvent): number =>
+  Object.values(e.guardrails?.piiRestored ?? {}).reduce((sum, n) => sum + (n ?? 0), 0);
+
+/** valid or repaired = true; invalid or cut by the output cap = false; not checked = NULL. */
+function schemaValid(result: SchemaResult | undefined): boolean | null {
+  if (result === 'valid' || result === 'repaired') return true;
+  if (result === 'invalid' || result === 'truncated') return false;
+  return null;
+}
+
+/** Whether the one repair attempt was made; NULL when there was no schema check. */
+function repairUsed(e: TraceEvent): boolean | null {
+  const { schemaResult, repair } = e.guardrails ?? {};
+  if (schemaResult === undefined || schemaResult === 'unchecked') return null;
+  return repair === 'attempted' || repair === 'failed';
+}
+
+export const AUDIT_COLUMN_NAMES = [
+  'request_id',
+  'team_id',
+  'scope',
+  'token_type',
+  'restored',
+  'at',
+];
+/**
+ * platform.pii_restore_audit rows (§8.2): one per token type the request
+ * restored, with how many. Never a value: the event carries none.
+ */
+export const auditRows = (e: TraceEvent): unknown[][] => {
+  const g = e.guardrails;
+  if (!g?.piiRestored || !g.piiScope || !e.teamId) return [];
+  return PII_TYPES.flatMap((type) => {
+    const n = g.piiRestored?.[type];
+    return n ? [[e.requestId, e.teamId, g.piiScope, type, n, new Date(e.atMs)]] : [];
+  });
+};
 export const TRACE_COLUMN_NAMES = TRACE_COLUMNS.map(([name]) => name);
 export const traceRow = (e: TraceEvent): unknown[] => TRACE_COLUMNS.map(([, value]) => value(e));
 

@@ -15,3 +15,4 @@ export * from './billing/budget-keys';
 export * from './traces/trace-events';
 export * from './traces/latency-histogram';
 export * from './traces/trace-context';
+export * from './guardrails/guardrail-policy';

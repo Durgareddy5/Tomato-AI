@@ -26,6 +26,11 @@ import { RetryBudget } from './resilience/retry-budget';
 import { LatencyStats } from './routing/latency-stats';
 import { PolicyStore } from './routing/policy-store';
 import { loadRoutingPolicies } from './routing/routing-policy.repository';
+import { Guardrails } from './guardrails/guardrails';
+import { PiiGuard } from './guardrails/pii/pii-guard';
+import { PiiCipher } from './pii-vault/pii-cipher';
+import { PiiVault, RedisPiiVaultBackend } from './pii-vault/pii-vault';
+import { PreviewSampler } from './tracing/preview-sampler';
 import { RedisTracePublisher } from './tracing/trace-publisher';
 
 /** Wires real dependencies from env. The one place that knows concrete classes. */
@@ -97,6 +102,20 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
     }),
   };
 
+  // Guardrails (§8). The vault shares the fail-fast connection: if Redis is
+  // down, a write fails within the command timeout and the request is masked.
+  const cipher = PiiCipher.fromBase64(env.PII_VAULT_KEY);
+  const piiGuard = new PiiGuard(
+    new PiiVault(new RedisPiiVaultBackend(redis), cipher),
+    cipher,
+    logger,
+  );
+  const guardrails = new Guardrails(piiGuard);
+  const previewSampler = new PreviewSampler({
+    p95: (model, kind) => latency.p95(model, kind),
+    rate: env.TRACE_PREVIEW_SAMPLE_RATE,
+  });
+
   const configSubscriber = new ConfigSubscriber(env.REDIS_URL, authService, policies, logger);
   // One trace per chat request, published after the response (§10.3).
   const traces = new RedisTracePublisher(redis, { logger });
@@ -112,6 +131,9 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
     ledgerFallback,
     routingHeaders,
     traces,
+    guardrails,
+    piiGuard,
+    previewSampler,
     /** Loads what must be in memory before the first request. */
     async start() {
       await policies.init();

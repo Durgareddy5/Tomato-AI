@@ -2,7 +2,8 @@ import { Errors, parseRequest } from '@tomato/core';
 import type { Request, Response } from 'express';
 import type { ApiKeysService } from '../api-keys/api-keys.service';
 import { toApiKeyDto } from '../api-keys/api-keys.dto';
-import type { TeamsService } from './teams.service';
+import { updateGuardrailsBody } from '../policies/policies.validator';
+import { toGuardrailsDto, type TeamsService } from './teams.service';
 import { toBudgetDto } from '../budgets/budgets.dto';
 import { toTeamDto } from './teams.dto';
 import { createKeyBody, createTeamBody, updateTeamBody, uuidParam } from './teams.validator';
@@ -42,6 +43,26 @@ export class TeamsController {
   update = async (req: Request, res: Response) => {
     const body = parseRequest(updateTeamBody, req.body ?? {});
     res.json({ team: toTeamDto(await this.teams.setStatus(idOf(req), body.status, actorOf(req))) });
+  };
+
+  getGuardrails = async (req: Request, res: Response) => {
+    res.json(toGuardrailsDto(await this.teams.getGuardrails(idOf(req))));
+  };
+
+  updateGuardrails = async (req: Request, res: Response) => {
+    const id = idOf(req);
+    const body = parseRequest(updateGuardrailsBody, req.body ?? {});
+    const updated = await this.teams.updateGuardrails(
+      id,
+      {
+        ...(body.pii_mode !== undefined && { piiMode: body.pii_mode }),
+        ...(body.pii_ttl_s !== undefined && { piiTtlSeconds: body.pii_ttl_s }),
+        ...(body.store_prompts !== undefined && { storePrompts: body.store_prompts }),
+        ...(body.blocked_topics !== undefined && { blockedTopics: body.blocked_topics }),
+      },
+      actorOf(req),
+    );
+    res.json(toGuardrailsDto(updated));
   };
 
   createKey = async (req: Request, res: Response) => {

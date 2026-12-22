@@ -1,3 +1,4 @@
+import type { GuardrailPolicy } from '@tomato/core';
 import type { TeamBudgets } from '../../billing/budget-limits';
 
 /**
@@ -15,6 +16,8 @@ export interface AuthContext {
   rpm: number;
   /** The team's budget limits, cached with the key (no Postgres on the hot path). */
   budgets: TeamBudgets;
+  /** The team's guardrail policy (§8), cached with the key the same way. */
+  guardrails: GuardrailPolicy;
 }
 
 /** A key as stored, joined with its team. */
@@ -27,4 +30,5 @@ export interface ApiKeyRecord {
   teamStatus: 'active' | 'suspended';
   rpm: number;
   budgets: TeamBudgets;
+  guardrails: GuardrailPolicy;
 }

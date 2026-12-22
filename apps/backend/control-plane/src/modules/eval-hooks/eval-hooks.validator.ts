@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { blockedTopicsSchema } from '../policies/policies.validator';
 
 /** null means "not set", the same as leaving the field out. */
 const opt = <T extends z.ZodType>(schema: T) =>
@@ -12,12 +13,7 @@ export const evalTeamBody = z
   .object({
     rpm: opt(z.number().int().min(1).max(100_000)),
     budget_inr: opt(z.number().finite().min(0).max(1_000_000_000)),
-    blocked_topics: opt(
-      z
-        .array(z.string().trim().min(1).max(200))
-        .max(100)
-        .transform((topics) => [...new Set(topics)]),
-    ),
+    blocked_topics: opt(blockedTopicsSchema),
   })
   .loose();
 

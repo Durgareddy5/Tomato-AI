@@ -1,4 +1,4 @@
-import { generateApiKey, hashApiKey, type UsageEvent } from '@tomato/core';
+import { DEFAULT_GUARDRAILS, generateApiKey, hashApiKey, type UsageEvent } from '@tomato/core';
 import { createLogger, type Logger } from '@tomato/observability';
 import {
   InMemoryThoughtSignatureStore,
@@ -10,6 +10,11 @@ import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
 import { createApp } from '../app';
+import { Guardrails } from '../guardrails/guardrails';
+import { PiiGuard } from '../guardrails/pii/pii-guard';
+import { PiiCipher } from '../pii-vault/pii-cipher';
+import { MemoryPiiVaultBackend, PiiVault } from '../pii-vault/pii-vault';
+import { KEEP_ALL_PREVIEWS, type PreviewSampler } from '../tracing/preview-sampler';
 import { NO_BUDGETS } from '../billing/budget-limits';
 import { InMemoryBudgetStore } from '../billing/budget-store.memory';
 import { OutputCaps } from '../billing/output-caps';
@@ -32,6 +37,16 @@ export const PEPPER = 'test-pepper-test-pepper-test-pepper';
 /** The default team of test keys (a UUID, like real team ids). */
 export const TEST_TEAM_ID = namedTestUuid('team:checkout');
 
+/** A fixed, test-only vault key (never used outside tests). */
+export const TEST_PII_CIPHER = new PiiCipher(Buffer.alloc(32, 0x5a));
+
+/** Guardrails over an in-memory vault; `vault.failing = true` makes it fail like Redis down. */
+export function createTestGuardrails(logger: Logger) {
+  const vault = new MemoryPiiVaultBackend();
+  const piiGuard = new PiiGuard(new PiiVault(vault, TEST_PII_CIPHER), TEST_PII_CIPHER, logger);
+  return { vault, piiGuard, guardrails: new Guardrails(piiGuard) };
+}
+
 export class InMemoryApiKeyRepository implements ApiKeyRepository {
   readonly records = new Map<string, ApiKeyRecord>();
   calls = 0;
@@ -48,6 +63,7 @@ export class InMemoryApiKeyRepository implements ApiKeyRepository {
       teamStatus: 'active',
       rpm: 60,
       budgets: NO_BUDGETS,
+      guardrails: DEFAULT_GUARDRAILS,
       ...record,
     });
     return key;
@@ -139,6 +155,8 @@ export async function startTestGateway(
     policies?: RoutingPolicy[];
     priceOverrides?: PriceOverrides;
     gatewayReplicas?: number;
+    /** Default: every trace keeps its previews, so tests can see them. */
+    previewSampler?: PreviewSampler;
   } = {},
 ) {
   const mock = createMockLlmServer({ firstTokenMs: 5, tokenDelayMs: 1, tokens: 12 });
@@ -173,7 +191,11 @@ export async function startTestGateway(
     failWith: undefined as Error | undefined,
   };
   const traces = new CollectingTraceSink();
+  const guard = createTestGuardrails(logger);
   const app = createApp({
+    guardrails: guard.guardrails,
+    piiGuard: guard.piiGuard,
+    previewSampler: options.previewSampler ?? KEEP_ALL_PREVIEWS,
     logger,
     traces,
     authService: new AuthService(keys, { pepper: PEPPER }),
@@ -201,6 +223,8 @@ export async function startTestGateway(
     budgetStore: routing.budgetStore,
     budgetSwitch,
     ledgerDirect,
+    /** The in-memory PII vault (entries, and `failing` to simulate Redis down). */
+    piiVault: guard.vault,
     health: routing.health,
     latencySamples: routing.latencySamples,
     resetResilience: routing.resetResilience,

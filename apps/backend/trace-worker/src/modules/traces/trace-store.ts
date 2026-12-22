@@ -3,6 +3,8 @@ import type { Queryable } from '@tomato/db';
 import {
   ATTEMPT_COLUMN_NAMES,
   attemptRows,
+  AUDIT_COLUMN_NAMES,
+  auditRows,
   buildRollups,
   ROLLUP_COLUMN_NAMES,
   rollupRow,
@@ -15,6 +17,8 @@ export interface TraceBatchResult {
   inserted: number;
   /** Events already stored (a redelivery, or a resend by the gateway's buffer): no effect. */
   duplicates: number;
+  /** New platform.pii_restore_audit rows. */
+  audited: number;
 }
 
 /**
@@ -29,6 +33,12 @@ export interface TraceBatchResult {
  * Rows are sent in request-id order and rollups in key order, so two
  * workers writing overlapping batches lock rows in the same order and
  * cannot deadlock.
+ *
+ * PII restore audit (§8.2): rows for every event that gave values back,
+ * chat or restore API. (request_id, token_type) is unique, so a
+ * redelivered event adds nothing. Restore-API events (kind pii_restore)
+ * are audit only: they are not chat traffic, so they never become trace
+ * rows or count in the rollups.
  */
 export async function writeTraceBatch(
   db: Queryable,
@@ -38,9 +48,10 @@ export async function writeTraceBatch(
   // buffer): keep the first, since ON CONFLICT cannot see a row of the same statement.
   const unique = new Map<string, TraceEvent>();
   for (const e of events) if (!unique.has(e.requestId)) unique.set(e.requestId, e);
-  const sorted = [...unique.values()].sort((a, b) =>
+  const all = [...unique.values()].sort((a, b) =>
     a.requestId < b.requestId ? -1 : a.requestId > b.requestId ? 1 : 0,
   );
+  const sorted = all.filter((e) => (e.kind ?? 'chat') === 'chat');
 
   const inserted = await insertRows<{ request_id: string }>(
     db,
@@ -65,7 +76,18 @@ export async function writeTraceBatch(
     ROLLUP_UPSERT,
   );
 
-  return { inserted: fresh.length, duplicates: events.length - fresh.length };
+  const audited = await insertRows(
+    db,
+    `INSERT INTO platform.pii_restore_audit (${AUDIT_COLUMN_NAMES.join(', ')})`,
+    all.flatMap(auditRows),
+    'ON CONFLICT (request_id, token_type) DO NOTHING RETURNING id',
+  );
+
+  return {
+    inserted: fresh.length,
+    duplicates: events.filter((e) => (e.kind ?? 'chat') === 'chat').length - fresh.length,
+    audited: audited.length,
+  };
 }
 
 /** An existing minute row: counters add up, histograms add bucket by bucket (obs.add_counts). */

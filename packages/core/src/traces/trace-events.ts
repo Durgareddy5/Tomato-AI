@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { PII_MODES, PII_TYPES } from '../guardrails/guardrail-policy';
 
 /**
  * Gateway -> trace worker, over the Redis stream `traces` (§10.3, §13.7).
@@ -13,9 +14,10 @@ import { z } from 'zod';
  * a `traceparent` header, every call of one agent conversation shares it,
  * and each call is a span (`spanId`, child of `parentSpanId`).
  *
- * No prompt or response text in this version: previews come in Phase 7,
- * when they can be PII-tokenized (§10.5). Later phases add optional fields
- * (cache, guardrails, prompt); `v` changes only for a breaking change.
+ * Prompt and response text appear only as short previews, taken from what
+ * went upstream (PII tokenized or masked), sampled, and only for teams
+ * with store_prompts (§10.1, §10.5). Later phases add optional fields
+ * (cache, prompt); `v` changes only for a breaking change.
  */
 export const TRACE_STREAM = 'traces';
 export const TRACE_EVENT_FIELD = 'e';
@@ -70,6 +72,50 @@ const decimal = z
   .regex(/^\d{1,12}(\.\d{1,16})?$/, 'a non-negative decimal (numeric(28,16)) as a string');
 const name = z.string().min(1).max(200);
 
+/** Preview length in characters (code points), §10.1. */
+export const TRACE_PREVIEW_CHARS = 500;
+
+/**
+ * What the event describes. chat (the default when absent): a chat
+ * completion. pii_restore: a call to the PII restore API (§8.2), stored
+ * only as restore audit rows, never as chat traffic.
+ */
+export const TRACE_KINDS = ['chat', 'pii_restore'] as const;
+
+/**
+ * JSON-schema output check (§8.4). result: valid; repaired (invalid, then
+ * valid after the one repair); invalid; truncated (cut by the output cap,
+ * not broken); unchecked (a schema that cannot be used). repair: none
+ * (not needed); attempted (it ran: `result` says whether it worked);
+ * failed (the repair call itself failed); skipped_budget (it did not fit
+ * the budget); not_possible (a stream, or the first call's usage unknown).
+ */
+export const SCHEMA_RESULTS = ['valid', 'repaired', 'invalid', 'truncated', 'unchecked'] as const;
+export const REPAIR_OUTCOMES = [
+  'none',
+  'attempted',
+  'failed',
+  'skipped_budget',
+  'not_possible',
+] as const;
+
+export const traceGuardrailsSchema = z.object({
+  piiMode: z.enum(PII_MODES).optional(),
+  /** Kinds of PII found in the request (never the values). */
+  piiTypes: z.array(z.enum(PII_TYPES)).max(PII_TYPES.length).optional(),
+  piiVault: z.enum(['not_needed', 'stored', 'unavailable', 'collision']).optional(),
+  piiApplied: z.enum(['none', 'tokens', 'masks']).optional(),
+  /** The vault scope (`s:<session>` or `r:<request>`): the restore audit's scope. */
+  piiScope: z.string().min(3).max(160).optional(),
+  /** Values given back to the caller, by type: becomes pii_restore_audit rows. */
+  piiRestored: z
+    .partialRecord(z.enum(PII_TYPES), z.number().int().min(1).max(2_147_483_647))
+    .optional(),
+  blockedTopic: z.string().min(1).max(200).optional(),
+  schemaResult: z.enum(SCHEMA_RESULTS).optional(),
+  repair: z.enum(REPAIR_OUTCOMES).optional(),
+});
+
 export const traceAttemptSchema = z.object({
   provider: name,
   model: name,
@@ -84,6 +130,7 @@ export const traceAttemptSchema = z.object({
 
 export const traceEventSchema = z.object({
   v: z.literal(TRACE_EVENT_VERSION),
+  kind: z.enum(TRACE_KINDS).optional(),
   requestId: z.string().min(1).max(128),
   /** The client's X-Request-Id, for correlation only. */
   clientRequestId: z.string().min(1).max(128).optional(),
@@ -158,10 +205,29 @@ export const traceEventSchema = z.object({
   overheadMs: ms.optional(),
   /** Per-stage durations (auth, admit, routing, …). */
   timings: z.record(z.string().min(1).max(64), ms),
+
+  // Guardrails (§8) and sampled previews (§10.5).
+  guardrails: traceGuardrailsSchema.optional(),
+  /** Up to TRACE_PREVIEW_CHARS code points each (a code point is at most 2 UTF-16 units). */
+  previews: z
+    .object({
+      prompt: z
+        .string()
+        .max(TRACE_PREVIEW_CHARS * 2)
+        .optional(),
+      response: z
+        .string()
+        .max(TRACE_PREVIEW_CHARS * 2)
+        .optional(),
+    })
+    .optional(),
 });
 
 export type TraceEvent = z.infer<typeof traceEventSchema>;
 export type TraceAttempt = z.infer<typeof traceAttemptSchema>;
+export type TraceGuardrails = z.infer<typeof traceGuardrailsSchema>;
+export type SchemaResult = (typeof SCHEMA_RESULTS)[number];
+export type RepairOutcome = (typeof REPAIR_OUTCOMES)[number];
 
 export const encodeTraceEvent = (event: TraceEvent): string => JSON.stringify(event);
 

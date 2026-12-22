@@ -5,9 +5,19 @@ import type { ConfigPublisher } from '../../common/events/config-publisher';
 import type { ApiKeysService, IssuedKey } from '../api-keys/api-keys.service';
 import { apiKeysRepository } from '../api-keys/api-keys.repository';
 import { budgetsRepository } from '../budgets/budgets.repository';
-import { policiesRepository } from '../policies/policies.repository';
+import { policiesRepository, type GuardrailSettings } from '../policies/policies.repository';
 import { teamsRepository } from './teams.repository';
 import type { Team, TeamStatus } from './teams.model';
+
+export type Guardrails = GuardrailSettings & { blockedTopics: string[] };
+
+/** API (and audit) shape: snake_case, like the rest of the admin API. */
+export const toGuardrailsDto = (g: Guardrails) => ({
+  pii_mode: g.piiMode,
+  pii_ttl_s: g.piiTtlSeconds,
+  store_prompts: g.storePrompts,
+  blocked_topics: g.blockedTopics,
+});
 
 export interface CreateTeamInput {
   name: string;
@@ -89,6 +99,58 @@ export class TeamsService {
       policiesRepository.listBlockedTopics(this.pool, id),
     ]);
     return { team, keys, budgets, blockedTopics };
+  }
+
+  /** A team's guardrail policy (§8): PII mode and TTL, previews, blocked topics. */
+  async getGuardrails(id: string): Promise<Guardrails> {
+    const team = await teamsRepository.findById(this.pool, id);
+    if (!team) throw Errors.notFound('Team not found.', 'team_not_found');
+    const [settings, blockedTopics] = await Promise.all([
+      policiesRepository.getGuardrails(this.pool, id),
+      policiesRepository.listBlockedTopics(this.pool, id),
+    ]);
+    return { ...settings, blockedTopics };
+  }
+
+  /**
+   * Changes the fields given, in one transaction with its audit entry, then
+   * tells every gateway (team.updated): their cached key records, which
+   * carry the policy, are dropped and re-read on the next request.
+   */
+  async updateGuardrails(
+    id: string,
+    changes: Partial<GuardrailSettings> & { blockedTopics?: readonly string[] | undefined },
+    actor: string,
+  ): Promise<Guardrails> {
+    const after = await withTransaction(this.pool, async (db) => {
+      const team = await teamsRepository.findByIdForUpdate(db, id);
+      if (!team) throw Errors.notFound('Team not found.', 'team_not_found');
+      await policiesRepository.ensureTeamPolicy(db, id);
+      const before: Guardrails = {
+        ...(await policiesRepository.getGuardrails(db, id, true)),
+        blockedTopics: await policiesRepository.listBlockedTopics(db, id),
+      };
+      await policiesRepository.updateGuardrails(db, id, changes);
+      if (changes.blockedTopics) {
+        await policiesRepository.replaceBlockedTopics(db, id, changes.blockedTopics);
+      }
+      const now: Guardrails = {
+        ...(await policiesRepository.getGuardrails(db, id)),
+        blockedTopics: await policiesRepository.listBlockedTopics(db, id),
+      };
+      await writeAudit(db, {
+        actor,
+        teamId: id,
+        action: 'guardrails.update',
+        entity: 'team_policy',
+        entityId: id,
+        before: toGuardrailsDto(before),
+        after: toGuardrailsDto(now),
+      });
+      return now;
+    });
+    await this.publisher.publish({ type: 'team.updated', teamId: id });
+    return after;
   }
 
   /** Suspending a team cuts off all its keys at once, on every gateway. */

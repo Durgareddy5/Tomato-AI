@@ -31,7 +31,10 @@ import { RedisBudgetStore } from '../../apps/backend/gateway/src/billing/budget-
 import { ConfigSubscriber } from '../../apps/backend/gateway/src/config/config-subscriber';
 import { PgApiKeyRepository } from '../../apps/backend/gateway/src/modules/auth/api-key.repository';
 import { AuthService } from '../../apps/backend/gateway/src/modules/auth/auth.service';
-import { createTestRouting } from '../../apps/backend/gateway/src/test-support/test-gateway';
+import {
+  createTestGuardrails,
+  createTestRouting,
+} from '../../apps/backend/gateway/src/test-support/test-gateway';
 import { hasInfra, integrationEnv } from './infra';
 
 const PEPPER = 'integration-test-pepper-0123456789abcdef';
@@ -107,6 +110,7 @@ describe.skipIf(!hasInfra)('Phase 2: eval hooks, admin API, instant revocation',
     gw = await listen(
       createGateway({
         logger: silent,
+        ...createTestGuardrails(silent),
         authService: auth,
         chatService: routing.chatService,
         // Its own usage stream: test traffic must never reach the real ledger.
@@ -220,6 +224,52 @@ describe.skipIf(!hasInfra)('Phase 2: eval hooks, admin API, instant revocation',
       expect(after?.budgets).toEqual({
         daily: { limitMicroInr: null, limitTokens: 5000, warnPct: 90 },
         monthly: { limitMicroInr: 100_000n, limitTokens: null, warnPct: 80 },
+      });
+    });
+
+    it('the gateway reads the guardrail policy and blocked topics with the key (Phase 7)', async () => {
+      const res = await createEvalTeam({
+        blocked_topics: ['crypto trading', 'competitor pricing'],
+      });
+      const { api_key } = (await res.json()) as { api_key: string };
+      const teamId = res.headers.get('x-tomato-team-id')!;
+      const repo = new PgApiKeyRepository(pg);
+      const find = () => repo.findByHash(hashApiKey(api_key, PEPPER));
+
+      // A new team gets the table defaults; topics come back sorted.
+      expect((await find())?.guardrails).toEqual({
+        piiMode: 'restore',
+        piiTtlSeconds: 86_400,
+        storePrompts: true,
+        blockedTopics: ['competitor pricing', 'crypto trading'],
+      });
+
+      await pg.query(
+        `UPDATE platform.team_policies SET pii_mode = 'mask', pii_ttl_s = 600, store_prompts = false
+          WHERE team_id = $1`,
+        [teamId],
+      );
+      expect((await find())?.guardrails).toEqual({
+        piiMode: 'mask',
+        piiTtlSeconds: 600,
+        storePrompts: false,
+        blockedTopics: ['competitor pricing', 'crypto trading'],
+      });
+
+      // The database refuses what the API would refuse.
+      for (const bad of [`pii_mode = 'off'`, 'pii_ttl_s = 59', 'pii_ttl_s = 604801']) {
+        await expect(
+          pg.query(`UPDATE platform.team_policies SET ${bad} WHERE team_id = $1`, [teamId]),
+        ).rejects.toMatchObject({ code: '23514' }); // check_violation
+      }
+
+      // No policy row at all (its topics go with it): the defaults, not an error.
+      await pg.query(`DELETE FROM platform.team_policies WHERE team_id = $1`, [teamId]);
+      expect((await find())?.guardrails).toEqual({
+        piiMode: 'restore',
+        piiTtlSeconds: 86_400,
+        storePrompts: true,
+        blockedTopics: [],
       });
     });
 
@@ -337,6 +387,111 @@ describe.skipIf(!hasInfra)('Phase 2: eval hooks, admin API, instant revocation',
       });
       await waitForStatus(api_key, 200);
     });
+
+    it('guardrails API: a new blocked topic is enforced by the gateway at once (Phase 7)', async () => {
+      const res = await createEvalTeam();
+      const teamId = res.headers.get('x-tomato-team-id');
+      const { api_key } = (await res.json()) as { api_key: string };
+      const ask = () =>
+        fetch(`${gw.url}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${api_key}`, 'content-type': 'application/json' },
+          body: JSON.stringify({
+            model: 'mock-fast',
+            messages: [{ role: 'user', content: 'Any Crypto-Trading tips?' }],
+          }),
+        });
+      expect((await ask()).status).toBe(200); // the key is now cached, without the topic
+
+      const path = `/api/teams/${teamId}/guardrails`;
+      expect(await (await admin(path)).json()).toEqual({
+        pii_mode: 'restore',
+        pii_ttl_s: 86_400,
+        store_prompts: true,
+        blocked_topics: [],
+      });
+      const patched = await admin(path, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          blocked_topics: ['crypto trading', 'crypto trading'],
+          pii_ttl_s: 600,
+        }),
+      });
+      expect(patched.status).toBe(200);
+      expect(await patched.json()).toEqual({
+        pii_mode: 'restore', // unchanged: not sent
+        pii_ttl_s: 600,
+        store_prompts: true,
+        blocked_topics: ['crypto trading'],
+      });
+
+      const started = performance.now();
+      let blocked: Response | undefined;
+      for (let i = 0; i < 100 && blocked?.status !== 400; i++) {
+        blocked = await ask();
+        if (blocked.status !== 400) await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(blocked?.status).toBe(400);
+      expect(((await blocked!.json()) as { error: { code: string } }).error.code).toBe(
+        'content_policy_violation',
+      );
+      expect(performance.now() - started).toBeLessThan(1_000); // far below the 60 s cache TTL
+
+      // The change is audited, before and after.
+      const audit = await pg.query(
+        `SELECT before, after FROM platform.audit_logs
+          WHERE team_id = $1 AND action = 'guardrails.update'`,
+        [teamId],
+      );
+      expect(audit.rows).toEqual([
+        {
+          before: {
+            pii_mode: 'restore',
+            pii_ttl_s: 86400,
+            store_prompts: true,
+            blocked_topics: [],
+          },
+          after: {
+            pii_mode: 'restore',
+            pii_ttl_s: 600,
+            store_prompts: true,
+            blocked_topics: ['crypto trading'],
+          },
+        },
+      ]);
+
+      // Replacing the list with an empty one unblocks the topic.
+      await admin(path, { method: 'PATCH', body: JSON.stringify({ blocked_topics: [] }) });
+      await waitForStatusOf(ask, 200);
+    });
+
+    it('guardrails API: validation, admin only, unknown team', async () => {
+      const res = await createEvalTeam();
+      const path = `/api/teams/${res.headers.get('x-tomato-team-id')}/guardrails`;
+      for (const bad of [
+        {},
+        { pii_mode: 'off' },
+        { pii_ttl_s: 59 },
+        { pii_ttl_s: 604_801 },
+        { store_prompts: 'yes' },
+        { blocked_topics: [''] },
+        { unknown: 1 },
+      ]) {
+        const r = await admin(path, { method: 'PATCH', body: JSON.stringify(bad) });
+        expect(r.status, JSON.stringify(bad)).toBe(400);
+      }
+      expect((await fetch(`${cp.url}${path}`)).status).toBe(401);
+      const missing = await admin(`/api/teams/${newId()}/guardrails`);
+      expect(missing.status).toBe(404);
+    });
+
+    async function waitForStatusOf(send: () => Promise<Response>, status: number) {
+      for (let i = 0; i < 100; i++) {
+        if ((await send()).status === status) return;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      throw new Error(`gateway never returned ${status}`);
+    }
 
     it('revoking twice is idempotent', async () => {
       const res = await createEvalTeam();

@@ -4,6 +4,7 @@ import type { Usage } from '@tomato/providers';
 import type { NextFunction, Request, Response } from 'express';
 import type { CapSource } from '../../billing/affordability';
 import type { BillingOutcome, BillingSession } from '../../billing/billing-session';
+import type { GuardrailOutcome } from '../../guardrails/guardrails';
 import type { Truncation } from '../../modules/chat/truncation';
 import type { AttemptRecord } from '../../resilience/failover';
 import type { RoutePlan } from '../../routing/router';
@@ -57,6 +58,8 @@ export interface RequestOutcome {
   presentedKeyPrefix?: string;
   /** Client went away before the response finished. */
   clientClosed?: boolean;
+  /** Blocked topic, PII handling, JSON-schema check (§8). Counts and kinds only, never text. */
+  guardrails?: GuardrailOutcome;
 }
 
 export interface RequestContext {
@@ -84,12 +87,18 @@ export interface RequestContext {
   abort: AbortController;
   /** Budget state; set by the admission middleware on metered routes. */
   billing?: BillingSession;
+  /**
+   * Tokenized or masked previews for the trace (§10.1), when the team allows
+   * them. Kept apart from `outcome` on purpose: the outcome goes into the
+   * request log line, and prompt text never does.
+   */
+  previews?: { prompt?: string; response?: string };
   /** Milliseconds since the request arrived. */
   elapsed(): number;
 }
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{8,128}$/;
-const SESSION_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+export const SESSION_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
 /** How a request ended, for the trace (requestContext's onFinalized hook). */
 export interface FinalizedRequest {

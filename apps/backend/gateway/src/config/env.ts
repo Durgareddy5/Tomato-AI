@@ -13,6 +13,20 @@ export const gatewayEnvSchema = baseEnvSchema
     GEMINI_API_KEY: optionalSecret,
     GROQ_API_KEY: optionalSecret,
     KEY_HASH_PEPPER: z.string().min(32, 'must be at least 32 characters'),
+    /**
+     * Encrypts the PII vault and names its tokens (§8.2): base64 of exactly
+     * 32 random bytes (`openssl rand -base64 32`). Required: the gateway
+     * never runs without PII protection. AWS KMS in production (§21).
+     */
+    PII_VAULT_KEY: z
+      .string()
+      .trim()
+      .refine(
+        (v) => /^[A-Za-z0-9+/]+={0,2}$/.test(v) && Buffer.from(v, 'base64').length === 32,
+        'must be base64 of exactly 32 bytes (openssl rand -base64 32)',
+      ),
+    /** Share of ordinary successful requests whose trace keeps previews (§10.5). */
+    TRACE_PREVIEW_SAMPLE_RATE: z.coerce.number().min(0).max(1).default(0.1),
     ENABLE_MOCK_PROVIDER: envFlag(false),
     MOCK_LLM_URL: z.url().default('http://127.0.0.1:8090/v1'),
     /** Honour X-Tomato-Chaos (§6.7). Off unless set; the evaluation deployment sets it. */

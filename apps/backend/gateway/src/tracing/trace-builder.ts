@@ -1,7 +1,9 @@
 import {
+  PII_TYPES,
   TRACE_EVENT_VERSION,
   traceEventSchema,
   type TraceEvent,
+  type TraceGuardrails,
   type TraceStatus,
 } from '@tomato/core';
 import { z } from 'zod';
@@ -21,6 +23,10 @@ export interface TraceInput {
   /** Whether the response head had been sent when the request ended. */
   headersSent: boolean;
   end: FinalizedRequest;
+  /** chat (default) or pii_restore (the restore API: audit only). */
+  kind?: TraceEvent['kind'];
+  /** Decides whether this trace keeps its previews (§10.5); none = never. */
+  keepPreviews?: (event: TraceEvent) => boolean;
 }
 
 /**
@@ -143,8 +149,52 @@ export function buildTraceEvent(
     timings: roundedTimings,
   };
 
-  const parsed = traceEventSchema.safeParse(candidate);
-  return parsed.success
-    ? { ok: true, event: parsed.data }
-    : { ok: false, issues: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`) };
+  const guardrails = guardrailsOf(ctx.outcome.guardrails);
+  const parsed = traceEventSchema.safeParse({
+    ...candidate,
+    ...(input.kind && input.kind !== 'chat' && { kind: input.kind }),
+    ...(guardrails && { guardrails }),
+  });
+  if (!parsed.success) {
+    return {
+      ok: false,
+      issues: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`),
+    };
+  }
+  const event = parsed.data;
+  // Previews only for the sampled share, decided on the finished event (status, latency).
+  const previews = ctx.previews;
+  if (previews && (previews.prompt || previews.response) && input.keepPreviews?.(event)) {
+    event.previews = {
+      ...(previews.prompt && { prompt: previews.prompt }),
+      ...(previews.response && { response: previews.response }),
+    };
+  }
+  return { ok: true, event };
+}
+
+/** Kinds and counts only: values never reach a trace. undefined = the guardrails never ran. */
+function guardrailsOf(g: RequestContext['outcome']['guardrails']): TraceGuardrails | undefined {
+  if (!g) return undefined;
+  const out: TraceGuardrails = {};
+  if (g.pii) {
+    out.piiMode = g.pii.mode;
+    const types = PII_TYPES.filter((t) => (g.pii!.found[t] ?? 0) > 0);
+    if (types.length > 0) out.piiTypes = types;
+    out.piiVault = g.pii.vault;
+    out.piiApplied = g.pii.applied;
+    const restored = Object.fromEntries(
+      PII_TYPES.flatMap((t) => ((g.pii!.restored[t] ?? 0) > 0 ? [[t, g.pii!.restored[t]!]] : [])),
+    );
+    if (Object.keys(restored).length > 0) {
+      out.piiRestored = restored;
+      out.piiScope = g.pii.scope;
+    }
+  }
+  if (g.blockedTopic) out.blockedTopic = g.blockedTopic.slice(0, 200);
+  if (g.schema) {
+    out.schemaResult = g.schema.result;
+    out.repair = g.schema.repair;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }

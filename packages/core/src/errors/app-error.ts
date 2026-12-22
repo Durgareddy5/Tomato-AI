@@ -117,6 +117,15 @@ export const Errors = {
       },
     ),
 
+  /** A guardrail refused the request: a blocked topic (§8.3). Never retried. */
+  contentPolicyViolation: (message: string) =>
+    new AppError(message, {
+      status: 400,
+      type: 'invalid_request_error',
+      code: 'content_policy_violation',
+      param: 'messages',
+    }),
+
   internal: (message = 'Internal server error.', cause?: unknown) =>
     new AppError(message, { status: 500, type: 'api_error', code: 'internal_error', cause }),
 } as const;
