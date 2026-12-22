@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { costOf, outputTokenInrUnits, toNanoInr, type PriceInput } from './cost';
+import { costOf, outputTokenInrUnits, toMicroInr, type PriceInput } from './cost';
 import { parseDecimal } from './decimal';
 
 const RATE = '92.3532';
@@ -81,13 +81,13 @@ describe('costOf (exact, worked by hand)', () => {
   });
 });
 
-describe('toNanoInr', () => {
-  it('rounds up to whole nano-rupees, so the budget counter never undercounts', () => {
-    // 0.002668083948 INR = 2,668,083.948 nano-INR -> 2,668,084
-    expect(toNanoInr(26_680_839_480_000n)).toBe(2_668_084n);
-    expect(toNanoInr(parseDecimal('1', 16))).toBe(1_000_000_000n);
-    expect(toNanoInr(1n)).toBe(1n);
-    expect(toNanoInr(0n)).toBe(0n);
+describe('toMicroInr', () => {
+  it('rounds up to whole micro-rupees, so the budget counter never undercounts', () => {
+    // 0.002668083948 INR = 2,668.083948 micro-INR -> 2,669
+    expect(toMicroInr(26_680_839_480_000n)).toBe(2_669n);
+    expect(toMicroInr(parseDecimal('1', 16))).toBe(1_000_000n);
+    expect(toMicroInr(1n)).toBe(1n);
+    expect(toMicroInr(0n)).toBe(0n);
   });
 });
 

@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto';
 import type { Redis } from '@tomato/db';
 import type { Logger } from '@tomato/observability';
+import { LuaScript } from '../shared/redis/lua-script';
 import {
   BREAKER,
   effectiveState,
@@ -191,22 +191,6 @@ for i = 1, #KEYS, 3 do
 end
 return 1
 `;
-
-/** Runs a script by SHA (cheap), loading it once if Redis does not know it yet. */
-class LuaScript {
-  private readonly sha: string;
-  constructor(private readonly source: string) {
-    this.sha = createHash('sha1').update(source).digest('hex');
-  }
-  async run(redis: Redis, keys: string[], args: Array<string | number>): Promise<unknown> {
-    try {
-      return await redis.evalsha(this.sha, keys.length, ...keys, ...args);
-    } catch (error) {
-      if (!String((error as Error).message).includes('NOSCRIPT')) throw error;
-      return redis.eval(this.source, keys.length, ...keys, ...args);
-    }
-  }
-}
 
 const recordScript = new LuaScript(RECORD_LUA);
 const snapshotScript = new LuaScript(SNAPSHOT_LUA);

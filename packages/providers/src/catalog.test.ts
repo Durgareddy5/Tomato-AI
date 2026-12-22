@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { MODEL_CATALOG, QUALITY_SCORE, priceAt } from './catalog';
+import { MODEL_CATALOG, QUALITY_SCORE } from './catalog';
 
 const byId = (id: string) => {
   const spec = MODEL_CATALOG.find((m) => m.id === id);
@@ -8,8 +8,6 @@ const byId = (id: string) => {
 };
 
 describe('catalog prices (official list prices, checked 2026-12-22)', () => {
-  const today = new Date('2026-12-22T12:00:00Z');
-
   // The exact table the user approved. A typo in catalog.ts fails here.
   it.each([
     ['openai/gpt-oss-20b', '0.17', '0.36', null],
@@ -19,18 +17,33 @@ describe('catalog prices (official list prices, checked 2026-12-22)', () => {
     ['gemini-3.5-flash-lite', '0.30', '2.50', '0.03'],
     ['gemini-3.6-flash', '0.75', '3.75', '0.075'],
   ])('%s: input %s, output %s, cached %s', (id, input, output, cached) => {
-    const p = priceAt(byId(id).pricing, today);
+    const p = byId(id).pricing.prices[0]!;
+    expect(p.effectiveFrom).toBeNull(); // in force when we checked
     expect([p.inputPer1M, p.outputPer1M, p.cachedInputPer1M]).toEqual([input, output, cached]);
   });
 
-  it('gemini-3.6-flash switches to the new price on 2027-01-01 (UTC)', () => {
-    const pricing = byId('gemini-3.6-flash').pricing;
-    expect(priceAt(pricing, new Date('2026-12-31T23:59:59Z')).inputPer1M).toBe('0.75');
-    expect(priceAt(pricing, new Date('2027-01-01T00:00:00Z'))).toMatchObject({
+  // The switch itself (at 00:00 UTC) is tested where prices are served:
+  // gateway billing/pricing-store.test.ts.
+  it('gemini-3.6-flash has a second price from 2027-01-01', () => {
+    expect(byId('gemini-3.6-flash').pricing.prices[1]).toEqual({
+      effectiveFrom: '2027-01-01',
       inputPer1M: '1.50',
-      outputPer1M: '7.50',
       cachedInputPer1M: '0.15',
+      outputPer1M: '7.50',
     });
+  });
+
+  it('price entries are oldest first, and only the first may have no start date', () => {
+    for (const m of MODEL_CATALOG) {
+      const [first, ...later] = m.pricing.prices;
+      expect(first, m.id).toBeDefined();
+      const dates = later.map((p) => p.effectiveFrom);
+      expect(
+        dates.every((d) => d !== null),
+        m.id,
+      ).toBe(true);
+      expect([...dates].sort(), m.id).toEqual(dates);
+    }
   });
 
   it('every model has a source, a check date and decimal-string prices', () => {

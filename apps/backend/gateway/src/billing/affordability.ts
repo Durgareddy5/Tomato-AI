@@ -1,9 +1,9 @@
 import {
   costOf,
   INR_COST_SCALE,
-  NANO_INR_SCALE,
+  MICRO_INR_SCALE,
   outputTokenInrUnits,
-  toNanoInr,
+  toMicroInr,
   type PriceInput,
 } from '@tomato/core';
 import type { ChatRequest, ModelSpec } from '@tomato/providers';
@@ -27,7 +27,7 @@ import { clientOutputCap, MIN_LOWERED_CAP, type OutputCaps } from './output-caps
 
 /** What is left of the team's budget: the tightest of its periods. null = no limit. */
 export interface BudgetHeadroom {
-  nanoInr: bigint | null;
+  microInr: bigint | null;
   tokens: number | null;
 }
 
@@ -38,7 +38,7 @@ export interface AffordableAttempt {
   /** Sent upstream as max_completion_tokens. */
   maxTokens: number;
   capSource: CapSource;
-  reserveNanoInr: bigint;
+  reserveMicroInr: bigint;
   /** Input upper bound + maxTokens. */
   reserveTokens: number;
 }
@@ -59,14 +59,14 @@ export interface AffordabilityInput {
   priceOf: (spec: ModelSpec) => PriceInput;
 }
 
-const NANO_TO_COST_UNITS = 10n ** BigInt(INR_COST_SCALE - NANO_INR_SCALE);
+const MICRO_TO_COST_UNITS = 10n ** BigInt(INR_COST_SCALE - MICRO_INR_SCALE);
 
 export function planAffordable(input: AffordabilityInput): AffordabilityPlan {
   const { headroom, inputTokens } = input;
   const clientCap = clientOutputCap(input.request);
 
   const reservation = (price: PriceInput, maxTokens: number) =>
-    toNanoInr(
+    toMicroInr(
       costOf(price, {
         promptTokens: inputTokens,
         cachedPromptTokens: 0,
@@ -74,14 +74,14 @@ export function planAffordable(input: AffordabilityInput): AffordabilityPlan {
       }).inrUnits,
     );
 
-  const fits = (reserveNanoInr: bigint, reserveTokens: number) =>
-    (headroom.nanoInr === null || reserveNanoInr <= headroom.nanoInr) &&
+  const fits = (reserveMicroInr: bigint, reserveTokens: number) =>
+    (headroom.microInr === null || reserveMicroInr <= headroom.microInr) &&
     (headroom.tokens === null || reserveTokens <= headroom.tokens);
 
   // A used-up budget serves nothing, not even a free model: the clear rule
   // is "over budget = 429", whatever the next request would cost.
   if (
-    (headroom.nanoInr !== null && headroom.nanoInr <= 0n) ||
+    (headroom.microInr !== null && headroom.microInr <= 0n) ||
     (headroom.tokens !== null && headroom.tokens <= 0)
   ) {
     return { attempts: [], unaffordable: [...input.candidates] };
@@ -94,13 +94,13 @@ export function planAffordable(input: AffordabilityInput): AffordabilityPlan {
   for (const spec of input.candidates) {
     const price = input.priceOf(spec);
     const cap = clientCap ?? input.caps.defaultFor(spec);
-    const reserveNanoInr = reservation(price, cap);
-    if (fits(reserveNanoInr, inputTokens + cap)) {
+    const reserveMicroInr = reservation(price, cap);
+    if (fits(reserveMicroInr, inputTokens + cap)) {
       full.push({
         spec,
         maxTokens: cap,
         capSource: clientCap === undefined ? 'default' : 'client',
-        reserveNanoInr,
+        reserveMicroInr,
         reserveTokens: inputTokens + cap,
       });
       continue;
@@ -111,7 +111,7 @@ export function planAffordable(input: AffordabilityInput): AffordabilityPlan {
         spec,
         maxTokens: room,
         capSource: 'lowered',
-        reserveNanoInr: reservation(price, room),
+        reserveMicroInr: reservation(price, room),
         reserveTokens: inputTokens + room,
       });
     } else {
@@ -124,9 +124,9 @@ export function planAffordable(input: AffordabilityInput): AffordabilityPlan {
   function largestCap(price: PriceInput, upTo: number): number {
     let cap = upTo;
     if (headroom.tokens !== null) cap = Math.min(cap, headroom.tokens - inputTokens);
-    if (headroom.nanoInr !== null) {
-      // ceil(x / 10^7) <= H  <=>  x <= H * 10^7, for whole nano-rupees H.
-      const limit = headroom.nanoInr * NANO_TO_COST_UNITS;
+    if (headroom.microInr !== null) {
+      // ceil(x / 10^10) <= H  <=>  x <= H * 10^10, for whole micro-rupees H.
+      const limit = headroom.microInr * MICRO_TO_COST_UNITS;
       const inputCost = costOf(price, {
         promptTokens: inputTokens,
         cachedPromptTokens: 0,

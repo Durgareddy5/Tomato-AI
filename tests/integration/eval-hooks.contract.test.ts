@@ -8,6 +8,7 @@
 import { once } from 'node:events';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { hashApiKey, newId } from '@tomato/core';
 import { createLogger } from '@tomato/observability';
 import { createPgPool, createRedis } from '@tomato/db';
 import {
@@ -179,6 +180,29 @@ describe.skipIf(!hasInfra)('Phase 2: eval hooks, admin API, instant revocation',
         [teamId],
       );
       expect(audit.rows.map((r) => r.action)).toEqual(['team.create', 'api_key.create']);
+    });
+
+    it('the gateway reads the budget limits with the key, exactly (Phase 4)', async () => {
+      const res = await createEvalTeam({ budget_inr: 0.1 });
+      const { api_key } = (await res.json()) as { api_key: string };
+      const teamId = res.headers.get('x-tomato-team-id')!;
+      const repo = new PgApiKeyRepository(pg);
+      const before = await repo.findByHash(hashApiKey(api_key, PEPPER));
+      expect(before?.budgets).toEqual({
+        daily: null,
+        monthly: { limitMicroInr: 100_000n, limitTokens: null, warnPct: 80 },
+      });
+
+      await pg.query(
+        `INSERT INTO platform.budgets (id, team_id, period, limit_inr, limit_tokens, warn_pct)
+         VALUES ($1, $2, 'daily', NULL, 5000, 90)`,
+        [newId(), teamId],
+      );
+      const after = await repo.findByHash(hashApiKey(api_key, PEPPER));
+      expect(after?.budgets).toEqual({
+        daily: { limitMicroInr: null, limitTokens: 5000, warnPct: 90 },
+        monthly: { limitMicroInr: 100_000n, limitTokens: null, warnPct: 80 },
+      });
     });
 
     it('treats null as not set and ignores unknown fields', async () => {

@@ -1,6 +1,6 @@
+import { costOf, type PriceInput } from '@tomato/core';
 import {
   QUALITY_SCORE,
-  priceAt,
   type ChatRequest,
   type ModelCatalog,
   type ModelSpec,
@@ -10,7 +10,7 @@ import { estimateInputTokens, expectedOutputTokens } from './token-estimate';
 
 /**
  * The router (§6.1, §6.2, §6.5). Pure: no I/O, no clock, no randomness.
- * Everything it needs (health, latency, time) is passed in, so every rule
+ * Everything it needs (health, latency, prices) is passed in, so every rule
  * is unit-tested directly.
  */
 
@@ -36,7 +36,11 @@ export interface RouteInput {
   health: (spec: ModelSpec) => ModelHealth;
   /** Rolling p50 in ms; undefined when there are no samples yet. */
   latencyP50: (spec: ModelSpec, kind: 'ttft' | 'total') => number | undefined;
-  now: Date;
+  /**
+   * The price in force now, from the PricingStore: the same prices billing
+   * uses, so `cheapest` ranks by what the team will actually be charged.
+   */
+  priceOf: (spec: ModelSpec) => PriceInput;
   /** X-Tomato-Fallback: off. Only the first choice is tried. */
   pinned: boolean;
 }
@@ -180,10 +184,16 @@ function scorer(strategy: RoutingStrategy, input: RouteInput): (spec: ModelSpec)
     case 'cheapest': {
       const inTokens = estimateInputTokens(input.request);
       const outTokens = expectedOutputTokens(input.request);
-      return (spec) => {
-        const p = priceAt(spec.pricing, input.now);
-        return (inTokens * Number(p.inputPer1M) + outTokens * Number(p.outputPer1M)) / 1_000_000;
-      };
+      // Exact INR cost, at each price version's own exchange rate. Number()
+      // only for sorting: a rounding there can at worst swap near-equal prices.
+      return (spec) =>
+        Number(
+          costOf(input.priceOf(spec), {
+            promptTokens: inTokens,
+            cachedPromptTokens: 0,
+            completionTokens: outTokens,
+          }).inrUnits,
+        );
     }
     case 'fastest': {
       const kind = input.request.stream ? 'ttft' : 'total';

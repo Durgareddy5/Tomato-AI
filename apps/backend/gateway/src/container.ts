@@ -10,6 +10,8 @@ import type { GatewayEnv } from './config/env';
 import { PgApiKeyRepository } from './modules/auth/api-key.repository';
 import { AuthService } from './modules/auth/auth.service';
 import type { RoutingHeaderOptions } from './modules/chat/chat.headers';
+import { PricingStore } from './billing/pricing-store';
+import { loadPriceVersions } from './billing/pricing.repository';
 import { ChatService } from './modules/chat/chat.service';
 import {
   InMemoryHealthStore,
@@ -45,6 +47,7 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
   // Routing and resilience (§6). Breaker state is shared through Redis; if
   // Redis is down each gateway falls back to its own in-memory breakers.
   const policies = new PolicyStore(() => loadRoutingPolicies(pg), logger);
+  const pricing = new PricingStore(() => loadPriceVersions(pg), logger);
   const health = new ResilientHealthStore(
     new RedisHealthStore(redis),
     new InMemoryHealthStore(),
@@ -65,6 +68,7 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
     health,
     executor,
     latencyP50: (spec, kind) => latency.p50(spec, kind),
+    pricing,
   });
   const routingHeaders: RoutingHeaderOptions = {
     chaosEnabled: env.ENABLE_CHAOS_HEADER,
@@ -88,6 +92,7 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
     /** Loads what must be in memory before the first request. */
     async start() {
       await policies.init();
+      await pricing.init(registry.catalog.list(), Date.now());
       latency.start();
       // Subscribe before serving traffic, so no revocation can be missed in between.
       await configSubscriber.start();

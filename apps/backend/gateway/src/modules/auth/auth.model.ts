@@ -1,3 +1,5 @@
+import type { TeamBudgets } from '../../billing/budget-limits';
+
 /**
  * Auth models. `ApiKeyRecord` is a `platform.api_keys` row joined with its
  * `platform.teams` row (infra/migrations/002_tenancy.sql), as read by the
@@ -11,6 +13,8 @@ export interface AuthContext {
   teamId: string;
   teamName: string;
   rpm: number;
+  /** The team's budget limits, cached with the key (no Postgres on the hot path). */
+  budgets: TeamBudgets;
 }
 
 /** A key as stored, joined with its team. */
@@ -22,4 +26,5 @@ export interface ApiKeyRecord {
   teamName: string;
   teamStatus: 'active' | 'suspended';
   rpm: number;
+  budgets: TeamBudgets;
 }

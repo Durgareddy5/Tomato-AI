@@ -9,6 +9,7 @@ import {
   type ProviderRegistry,
   type ProviderStream,
 } from '@tomato/providers';
+import type { PricingStore } from '../../billing/pricing-store';
 import type { RequestContext } from '../../common/middlewares/request-context';
 import { modelKey, type HealthStore, type ModelStatus } from '../../resilience/breaker-store';
 import {
@@ -41,6 +42,7 @@ export interface ChatServiceDeps {
   health: HealthStore;
   executor: FailoverExecutor;
   latencyP50: (spec: ModelSpec, kind: LatencyKind) => number | undefined;
+  pricing: PricingStore;
   now?: () => Date;
 }
 
@@ -112,7 +114,8 @@ export class ChatService {
     latencyKind: LatencyKind,
     attempt: (spec: ModelSpec, call: CallContext) => Promise<T>,
   ): Promise<Served<T>> {
-    const { registry, policies, health, executor } = this.deps;
+    const { registry, policies, health, executor, pricing } = this.deps;
+    const nowMs = this.now().getTime();
     let t = performance.now();
     const policy = policies.resolve(call.teamId, routing.route);
     const models = registry.catalog.list();
@@ -124,7 +127,7 @@ export class ChatService {
       catalog: registry.catalog,
       health: (spec) => toModelHealth(status.get(modelKey(spec.provider, spec.id))),
       latencyP50: this.deps.latencyP50,
-      now: this.now(),
+      priceOf: (spec) => pricing.priceAt(spec, nowMs).price,
       pinned: routing.pinned,
     });
     ctx.timings.routing = performance.now() - t;

@@ -10,6 +10,8 @@ import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
 import { createApp } from '../app';
+import { NO_BUDGETS } from '../billing/budget-limits';
+import { catalogPricingStore } from './catalog-prices';
 import type { ApiKeyRepository } from '../modules/auth/api-key.repository';
 import { AuthService } from '../modules/auth/auth.service';
 import type { ApiKeyRecord } from '../modules/auth/auth.model';
@@ -37,6 +39,7 @@ export class InMemoryApiKeyRepository implements ApiKeyRepository {
       teamName: 'checkout',
       teamStatus: 'active',
       rpm: 60,
+      budgets: NO_BUDGETS,
       ...record,
     });
     return key;
@@ -100,6 +103,7 @@ export async function createTestRouting(
     health,
     executor,
     latencyP50: () => undefined,
+    pricing: await catalogPricingStore(registry.catalog.list()),
   });
   // Chaos may target the mock provider here: the only provider tests have.
   const routingHeaders: RoutingHeaderOptions = { chaosEnabled: true, chaosProviders: ['mock'] };

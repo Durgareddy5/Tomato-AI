@@ -53,6 +53,7 @@ export class AuthService {
       teamId: record.teamId,
       teamName: record.teamName,
       rpm: record.rpm,
+      budgets: record.budgets,
     };
   }
 

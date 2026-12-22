@@ -6,9 +6,10 @@ import type { ProviderName } from './types';
  * - Limits: each provider's /models endpoint (checked 2026-12-22).
  * - Timeouts: from measured latencies.
  * - Prices: official list prices, paid/standard tier, USD per 1M tokens,
- *   checked 2026-12-22 (sources below). They seed the versioned
- *   `platform.provider_pricing` table (Phase 4), which is the runtime source
- *   for billing; the router uses these for the `cheapest` ranking.
+ *   checked 2026-12-22 (sources below). They are NOT read at runtime: they
+ *   seed the versioned `platform.provider_pricing` table (`pnpm db:seed`),
+ *   and the gateway's PricingStore serves that table to billing and to the
+ *   router's `cheapest` strategy alike.
  */
 export type ModelTier = 'fast' | 'balanced' | 'quality';
 
@@ -276,20 +277,6 @@ export const MODEL_CATALOG: readonly ModelSpec[] = [
     }),
   },
 ];
-
-/**
- * The price in force at `at` (UTC). Entries are sorted oldest first; the
- * last one whose effectiveFrom is not after `at` wins.
- */
-export function priceAt(pricing: ModelPricing, at: Date): ModelPrice {
-  const day = at.toISOString().slice(0, 10);
-  let current: ModelPrice | undefined;
-  for (const entry of pricing.prices) {
-    if (entry.effectiveFrom === null || entry.effectiveFrom <= day) current = entry;
-  }
-  if (!current) throw new Error('no price in force: catalog pricing is misconfigured');
-  return current;
-}
 
 export class ModelCatalog {
   private readonly byId: ReadonlyMap<string, ModelSpec>;

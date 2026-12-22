@@ -1,10 +1,19 @@
 import { MODEL_CATALOG, ModelCatalog, type ChatRequest, type ModelSpec } from '@tomato/providers';
 import { describe, expect, it } from 'vitest';
+import { PricingStore } from '../billing/pricing-store';
+import { catalogPriceVersions } from '../test-support/catalog-prices';
 import { planRoute, type ModelHealth, type RouteInput } from './router';
 import type { PolicyEntry, RoutingPolicy } from './routing-policy.model';
 
 const catalog = new ModelCatalog(MODEL_CATALOG, new Set(['groq', 'gemini', 'mock'] as const));
 const TODAY = new Date('2026-12-22T12:00:00Z');
+const prices = new PricingStore(async () => catalogPriceVersions(MODEL_CATALOG));
+await prices.init(MODEL_CATALOG, TODAY.getTime());
+/** The prices in force on a date, as the PricingStore serves them. */
+const pricesOn =
+  (date: Date): RouteInput['priceOf'] =>
+  (spec) =>
+    prices.priceAt(spec, date.getTime()).price;
 
 const entry = (
   position: number,
@@ -47,7 +56,7 @@ function plan(over: Partial<RouteInput> = {}, health: Record<string, ModelHealth
     catalog,
     health: (s: ModelSpec) => health[s.id] ?? 'healthy',
     latencyP50: () => undefined,
-    now: TODAY,
+    priceOf: pricesOn(TODAY),
     pinned: false,
     ...over,
   });
@@ -94,8 +103,11 @@ describe('strategies', () => {
       entries: [entry(0, 'gemini', 'gemini-3.6-flash'), entry(1, 'groq', 'qwen/qwen3.8-27b')],
     };
     // 2026: 3.6-flash $0.75/$3.75 < qwen $0.80/$4.00. 2027: 3.6-flash $1.50/$7.50 > qwen.
-    expect(ids(plan({ policy, now: TODAY }))).toEqual(['gemini-3.6-flash', 'qwen/qwen3.8-27b']);
-    expect(ids(plan({ policy, now: new Date('2027-01-02T00:00:00Z') }))).toEqual([
+    expect(ids(plan({ policy, priceOf: pricesOn(TODAY) }))).toEqual([
+      'gemini-3.6-flash',
+      'qwen/qwen3.8-27b',
+    ]);
+    expect(ids(plan({ policy, priceOf: pricesOn(new Date('2027-01-02T00:00:00Z')) }))).toEqual([
       'qwen/qwen3.8-27b',
       'gemini-3.6-flash',
     ]);

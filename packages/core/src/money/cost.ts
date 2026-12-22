@@ -10,14 +10,18 @@ import { formatDecimal, parseDecimal, rescale } from './decimal';
  *   cost is exact at 6 + 6 = 12 decimals            (numeric(24,12))
  * - USD x rate is exact at 12 + 4 = 16 decimals     (numeric(28,16))
  * The ledger stores these exact figures. Only the Redis budget counters
- * round, to whole nano-rupees, and always up (see toNanoInr).
+ * round, to whole micro-rupees, and always up (see toMicroInr).
  */
 export const PRICE_SCALE = 6;
 export const RATE_SCALE = 4;
 export const USD_COST_SCALE = PRICE_SCALE * 2; // 12
 export const INR_COST_SCALE = USD_COST_SCALE + RATE_SCALE; // 16
-/** Redis budget counters: integer nano-rupees (1 INR = 1e9). */
-export const NANO_INR_SCALE = 9;
+/**
+ * Redis budget counters: integer micro-rupees (1 INR = 1e6). Lua does its
+ * arithmetic in doubles, exact only below 2^53 (~9e15): in micro-rupees that
+ * is ~₹9 billion, above the largest budget we accept (₹1e9).
+ */
+export const MICRO_INR_SCALE = 6;
 
 /** One price version as stored in platform.provider_pricing. Decimal strings. */
 export interface PriceInput {
@@ -81,9 +85,9 @@ export function costOf(price: PriceInput, tokens: BillableTokens): Cost {
   };
 }
 
-/** Exact INR (16 decimals) -> whole nano-rupees, rounded UP so a budget is never undercounted. */
-export function toNanoInr(inrUnits: bigint): bigint {
-  return rescale(inrUnits, INR_COST_SCALE, NANO_INR_SCALE, 'up');
+/** Exact INR (16 decimals) -> whole micro-rupees, rounded UP so a budget is never undercounted. */
+export function toMicroInr(inrUnits: bigint): bigint {
+  return rescale(inrUnits, INR_COST_SCALE, MICRO_INR_SCALE, 'up');
 }
 
 /** INR price of ONE output token at INR_COST_SCALE (exact). */
