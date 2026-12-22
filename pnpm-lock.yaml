@@ -17,6 +17,9 @@ importers:
       '@tomato/db':
         specifier: workspace:*
         version: link:packages/db
+      '@tomato/observability':
+        specifier: workspace:*
+        version: link:packages/observability
       '@tomato/providers':
         specifier: workspace:*
         version: link:packages/providers
@@ -47,6 +50,43 @@ importers:
       vitest:
         specifier: ^5.1.2
         version: 5.1.2(@types/node@26.6.12)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16))
+
+  apps/backend/control-plane:
+    dependencies:
+      '@tomato/core':
+        specifier: workspace:*
+        version: link:../../../packages/core
+      '@tomato/db':
+        specifier: workspace:*
+        version: link:../../../packages/db
+      '@tomato/observability':
+        specifier: workspace:*
+        version: link:../../../packages/observability
+      '@tomato/providers':
+        specifier: workspace:*
+        version: link:../../../packages/providers
+      express:
+        specifier: ^5.3.0
+        version: 5.3.0
+      helmet:
+        specifier: ^9.0.0
+        version: 9.0.0
+      ioredis:
+        specifier: ^6.2.0
+        version: 6.2.0
+      pg:
+        specifier: ^8.23.1
+        version: 8.23.1
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@types/express':
+        specifier: ^5.0.6
+        version: 5.0.6
+      '@types/pg':
+        specifier: ^8.23.1
+        version: 8.23.1
 
   apps/backend/gateway:
     dependencies:

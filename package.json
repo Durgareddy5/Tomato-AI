@@ -21,12 +21,14 @@
     "smoke:providers": "tsx --env-file-if-exists=.env scripts/smoke-providers.ts",
     "dev:key": "tsx --env-file-if-exists=.env scripts/create-dev-key.ts",
     "dev:gateway": "pnpm --filter @tomato/gateway dev",
-    "dev:mock-llm": "pnpm --filter @tomato/mock-llm dev"
+    "dev:mock-llm": "pnpm --filter @tomato/mock-llm dev",
+    "dev:control-plane": "pnpm --filter @tomato/control-plane dev"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@tomato/core": "workspace:*",
     "@tomato/db": "workspace:*",
+    "@tomato/observability": "workspace:*",
     "@tomato/providers": "workspace:*",
     "@types/node": "^26.6.12",
     "eslint": "^10.17.0",

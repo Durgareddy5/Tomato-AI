@@ -8,8 +8,10 @@ export default defineConfig({
       'tests/**/*.test.ts',
     ],
     environment: 'node',
-    // Integration tests (Postgres/Redis) are opt-in with INTEGRATION=1, so the
-    // default `pnpm test` stays fast and needs no running infrastructure.
+    // Loads .env for local runs. Integration tests (tests/integration) need
+    // Postgres + Redis: they skip when DATABASE_URL/REDIS_URL are missing,
+    // except in CI, where REQUIRE_INTEGRATION=1 turns a skip into a failure.
+    setupFiles: ['tests/setup-env.ts'],
     passWithNoTests: false,
   },
 });

@@ -1,32 +1,12 @@
-import { AppError, Errors, toAppError } from '@tomato/core';
+import { AppError, Errors, bodyParserErrorToAppError, toAppError } from '@tomato/core';
 import type { Logger } from '@tomato/observability';
 import { ProviderError, UpstreamAbortedError } from '@tomato/providers';
 import type { NextFunction, Request, Response } from 'express';
 import { providerErrorToAppError } from '../errors/provider-error.mapper';
 
-/** Errors thrown by express.json() carry a `type`. */
-interface BodyParserError {
-  type?: string;
-  status?: number;
-}
-
 export function toClientError(error: unknown): AppError {
   if (error instanceof ProviderError) return providerErrorToAppError(error);
-  const bodyError = error as BodyParserError;
-  if (bodyError?.type === 'entity.parse.failed') {
-    return Errors.invalidRequest('Request body is not valid JSON.', undefined, 'invalid_json');
-  }
-  if (bodyError?.type === 'entity.too.large') {
-    return new AppError('Request body is too large.', {
-      status: 413,
-      type: 'invalid_request_error',
-      code: 'request_too_large',
-    });
-  }
-  if (bodyError?.type === 'encoding.unsupported' || bodyError?.type === 'charset.unsupported') {
-    return Errors.invalidRequest('Unsupported request encoding.');
-  }
-  return toAppError(error);
+  return bodyParserErrorToAppError(error) ?? toAppError(error);
 }
 
 /**

@@ -56,9 +56,28 @@ export class AuthService {
     };
   }
 
-  /** Drops a cached key at once (called on revocation events). */
+  /** Drops a cached key at once (revocation event). */
   evict(keyHash: string): void {
     this.cache.delete(keyHash);
+  }
+
+  /** Drops every cached key of a team (suspended, or otherwise changed). */
+  evictTeam(teamId: string): void {
+    for (const [hash, entry] of this.cache) {
+      if (entry.record?.teamId === teamId) this.cache.delete(hash);
+    }
+  }
+
+  /**
+   * Forgets everything. Used after the pub/sub connection was lost: messages
+   * sent while we were disconnected are gone, so nothing cached can be trusted.
+   */
+  clear(): void {
+    this.cache.clear();
+  }
+
+  get size(): number {
+    return this.cache.size;
   }
 
   private async lookup(keyHash: string): Promise<ApiKeyRecord | undefined> {

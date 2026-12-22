@@ -1,4 +1,4 @@
-import { Errors } from '@tomato/core';
+import { Errors, parseRequest } from '@tomato/core';
 import type { ChatRequest } from '@tomato/providers';
 import { z } from 'zod';
 
@@ -175,35 +175,20 @@ const chatRequestSchema = z
     }
   });
 
-/** OpenAI-style param path, e.g. `messages[1].content`. */
-function paramPath(path: PropertyKey[]): string {
-  return path
-    .map((p, i) => (typeof p === 'number' ? `[${p}]` : `${i === 0 ? '' : '.'}${String(p)}`))
-    .join('');
-}
-
 export function validateChatRequest(body: unknown): ChatRequest {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) {
     throw Errors.invalidRequest(
       'Request body must be a JSON object (Content-Type: application/json).',
     );
   }
-  const result = chatRequestSchema.safeParse(body);
-  if (!result.success) {
-    const issue = result.error.issues[0];
-    const param = issue ? paramPath(issue.path) : undefined;
-    throw Errors.invalidRequest(
-      issue ? `${param ? `${param}: ` : ''}${issue.message}` : 'Invalid request.',
-      param || undefined,
-    );
-  }
+  const parsed = parseRequest(chatRequestSchema, body);
   // Only fields we implement leave this function. (Unknown fields inside
   // messages, e.g. extra_content, are dropped later by the adapters'
   // allow-list, toWireMessage.)
-  const data = result.data as Record<string, unknown>;
+  const data = parsed as Record<string, unknown>;
   const request: Record<string, unknown> = {
-    model: result.data.model,
-    messages: result.data.messages,
+    model: parsed.model,
+    messages: parsed.messages,
   };
   for (const key of FORWARDED_KEYS) {
     if (data[key] !== undefined) request[key] = data[key];

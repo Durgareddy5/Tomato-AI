@@ -1,6 +1,7 @@
 import { createPgPool, createRedis } from '@tomato/db';
 import type { Logger } from '@tomato/observability';
 import { ProviderRegistry, RedisThoughtSignatureStore } from '@tomato/providers';
+import { ConfigSubscriber } from './config/config-subscriber';
 import type { GatewayEnv } from './config/env';
 import { PgApiKeyRepository } from './modules/auth/api-key.repository';
 import { AuthService } from './modules/auth/auth.service';
@@ -24,11 +25,15 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
     logger,
   });
 
+  const authService = new AuthService(new PgApiKeyRepository(pg), { pepper: env.KEY_HASH_PEPPER });
+  const configSubscriber = new ConfigSubscriber(env.REDIS_URL, authService, logger);
+
   return {
     pg,
+    configSubscriber,
     redis,
     registry,
-    authService: new AuthService(new PgApiKeyRepository(pg), { pepper: env.KEY_HASH_PEPPER }),
+    authService,
     chatService: new ChatService(registry, env.DEFAULT_MODEL),
     readinessChecks: {
       postgres: async () => {
@@ -39,6 +44,7 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
       },
     },
     async close() {
+      await configSubscriber.close();
       await registry.close();
       await Promise.allSettled([pg.end(), redis.quit()]);
     },

@@ -5,6 +5,22 @@ import type { ProviderAdapter } from './http/openai-compatible';
 import type { ThoughtSignatureStore } from './signatures/thought-signatures';
 import type { ProviderName } from './types';
 
+/**
+ * Real providers that have a key configured, sorted. This single function
+ * defines both what GET /api/eval/providers returns and which names the
+ * X-Tomato-Chaos header accepts (§16), so the two can never disagree.
+ * The mock provider is never included: it is not a real provider.
+ */
+export function configuredRealProviders(keys: {
+  groqApiKey?: string | undefined;
+  geminiApiKey?: string | undefined;
+}): ProviderName[] {
+  const names: ProviderName[] = [];
+  if (keys.geminiApiKey) names.push('gemini');
+  if (keys.groqApiKey) names.push('groq');
+  return names;
+}
+
 export interface ProviderRegistryOptions {
   groqApiKey?: string | undefined;
   geminiApiKey?: string | undefined;

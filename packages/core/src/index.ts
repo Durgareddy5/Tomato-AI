@@ -2,3 +2,8 @@ export * from './config/env';
 export * from './errors/app-error';
 export * from './ids';
 export * from './security/api-keys';
+export * from './security/passwords';
+export * from './errors/body-parser';
+export * from './contract';
+export * from './config-events';
+export * from './errors/validation';

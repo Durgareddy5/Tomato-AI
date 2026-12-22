@@ -3,6 +3,8 @@ import type { Logger } from '@tomato/observability';
 
 export type PgPool = pg.Pool;
 export type PgClient = pg.PoolClient;
+/** Anything that can run a query: the pool, or a client inside a transaction. */
+export type Queryable = pg.Pool | pg.PoolClient;
 
 export interface CreatePgPoolOptions {
   connectionString: string;

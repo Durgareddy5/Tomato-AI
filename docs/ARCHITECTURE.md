@@ -221,7 +221,7 @@ The gateway sits between the application and the provider, so it must pass token
 |---|---|
 | In-memory config | Keys (by hash), teams, policies, prompts and pricing are kept in memory, loaded at startup from `config:snapshot` (Postgres as fallback) and refreshed through `config:changed` pub/sub. Postgres is touched only on a cache miss for a key |
 | Hashed key lookup | Key hash = **HMAC-SHA-256(key, server pepper)**. A fast hash is safe because keys are long and random (high entropy); bcrypt is designed for human passwords and takes ~100 ms on purpose. The pepper means a leaked database alone can't be used to test candidate keys |
-| Revocation | Revoking a key → `config:changed` → every gateway evicts it **immediately**. Cached auth entries also have a 60 s TTL as a safety net if a message is lost, so a revoked key works for at most 60 s (normally 0) |
+| Revocation | Revoking a key (or suspending a team) → commit → `PUBLISH config:changed` → every gateway evicts it **immediately** (measured: same millisecond; integration test asserts < 1 s). Messages carry the key **hash**, never the key. Pub/sub drops messages sent while a subscriber is disconnected, so on every **re**connect the gateway clears its whole auth cache; plus a 60 s TTL as the last safety net |
 | Negative key cache | Unknown key hashes are cached for 60 s (`negkey:*`), so spamming invalid keys can't overload Postgres |
 | One Redis round trip | One Lua script does the rate limit and the budget reservation; breaker states are read in the same pipeline |
 | PII vault in Redis | Encrypted values with a TTL in Redis; the audit goes to Postgres asynchronously (§8.2) |
@@ -965,7 +965,14 @@ The client-facing API keeps OpenAI response semantics, because the evaluators' t
 
 ## 16. Evaluator test hooks (exact contract)
 
-Enabled only when `ENABLE_EVAL_HOOKS=true`; otherwise they return `404`.
+Enabled only when `ENABLE_EVAL_HOOKS=true`; otherwise the routes are not registered and return `404` (not `401`: auth is applied per admin route, so unknown `/api/*` paths stay 404).
+
+Implementation notes (`apps/backend/control-plane/src/modules/eval-hooks`):
+- **Bodies are exactly the contract** (`{"api_key"}`, `{"providers"}`). The new team's id travels in the `X-Tomato-Team-Id` header, where it can't break a strict test.
+- `budget_inr` becomes the team's **monthly** budget (`platform.budgets`, `numeric(14,4)`, sent as a decimal string, never a float). `null` means "not set"; unknown fields are ignored; topics are trimmed and de-duplicated.
+- Team, policy row, topics, budget, key and audit entries are written in **one transaction**: never a team without a key.
+- The hooks are unauthenticated by contract, so they are rate-limited per client IP (`EVAL_HOOKS_PER_MINUTE`, default 120).
+- `GET /api/eval/providers` and the chaos header both use `configuredRealProviders()` (`packages/providers`): one function, so the two lists can't diverge. The mock is never included.
 
 | Endpoint | Contract |
 |---|---|

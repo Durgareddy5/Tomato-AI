@@ -22,6 +22,9 @@ const app = createApp({
   trustProxyHops: env.TRUST_PROXY_HOPS,
 });
 
+// Subscribe before serving traffic, so no revocation can be missed in between.
+await container.configSubscriber.start();
+
 const server = app.listen(env.PORT, env.HOST, () => {
   logger.info(
     { port: env.PORT, providers: container.registry.names(), defaultModel: env.DEFAULT_MODEL },
