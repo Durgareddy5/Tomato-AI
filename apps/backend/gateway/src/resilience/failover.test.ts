@@ -44,8 +44,9 @@ const err = (
   extra: { status?: number; retryAfterMs?: number } = {},
 ) => new ProviderError(`${kind}`, { provider: provider.provider, kind, ...extra });
 
-function setup(over: { rateLimitDefaultWaitMs?: number } = {}) {
-  const health = new InMemoryHealthStore();
+function setup(over: { rateLimitDefaultWaitMs?: number; now?: () => number } = {}) {
+  const { now, ...executorOver } = over;
+  const health = new InMemoryHealthStore(now);
   const retryBudget = new RetryBudget();
   const sleep = vi.fn(async () => undefined);
   const recordLatency = vi.fn();
@@ -56,7 +57,7 @@ function setup(over: { rateLimitDefaultWaitMs?: number } = {}) {
     recordLatency,
     sleep,
     random: () => 0.5,
-    ...over,
+    ...executorOver,
   });
   const call: CallContext = {
     signal: new AbortController().signal,
@@ -427,7 +428,12 @@ describe('all candidates rate limited -> 429, anything else -> 502 (§6.3)', () 
   });
 
   it('the default is also the cooldown when a 429 has no Retry-After', async () => {
-    const { executor, input, health } = setup({ rateLimitDefaultWaitMs: 3_000 });
+    // A frozen clock: with the real one, any millisecond between setting the
+    // cooldown and reading it makes 3000 read as 2999 (flaky on slow CI runners).
+    const { executor, input, health } = setup({
+      rateLimitDefaultWaitMs: 3_000,
+      now: () => 1_000_000,
+    });
     const { fn } = scripted({ 'openai/gpt-oss-20b': [r429(GROQ_20B)] });
     await failure(executor.run(input(plan([GROQ_20B])), fn));
     const key = modelKey('groq', 'openai/gpt-oss-20b');
