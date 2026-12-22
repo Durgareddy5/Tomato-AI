@@ -2,6 +2,8 @@ import type { Logger } from '@tomato/observability';
 import type { ProviderRegistry } from '@tomato/providers';
 import express, { type Express } from 'express';
 import helmet from 'helmet';
+import { admission } from './billing/admission.middleware';
+import type { BudgetStore } from './billing/budget-store';
 import { errorHandler, notFound } from './common/middlewares/error-handler';
 import { requestContext } from './common/middlewares/request-context';
 import { requireApiKey } from './modules/auth/auth.middleware';
@@ -18,6 +20,7 @@ export interface GatewayDeps {
   logger: Logger;
   authService: AuthService;
   chatService: ChatService;
+  budgetStore: BudgetStore;
   routingHeaders: RoutingHeaderOptions;
   registry: ProviderRegistry;
   readinessChecks: Record<string, ReadinessCheck>;
@@ -43,7 +46,13 @@ export function createApp(deps: GatewayDeps): Express {
   const auth = requireApiKey(deps.authService);
   const v1 = express.Router();
   v1.use(express.json({ limit: '1mb' }));
-  v1.use(chatRoutes(new ChatController(deps.chatService, deps.logger, deps.routingHeaders), auth));
+  v1.use(
+    chatRoutes(
+      new ChatController(deps.chatService, deps.logger, deps.routingHeaders),
+      auth,
+      admission(deps.budgetStore, deps.logger),
+    ),
+  );
   v1.use(modelsRoutes(deps.registry, auth));
   app.use('/v1', v1);
 

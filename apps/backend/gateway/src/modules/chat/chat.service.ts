@@ -9,6 +9,14 @@ import {
   type ProviderRegistry,
   type ProviderStream,
 } from '@tomato/providers';
+import {
+  planAffordable,
+  type AffordableAttempt,
+  type CapSource,
+} from '../../billing/affordability';
+import { BudgetExceededError } from '../../billing/budget-errors';
+import { inputTokenUpperBound } from '../../billing/input-bound';
+import type { OutputCaps } from '../../billing/output-caps';
 import type { PricingStore } from '../../billing/pricing-store';
 import type { RequestContext } from '../../common/middlewares/request-context';
 import { modelKey, type HealthStore, type ModelStatus } from '../../resilience/breaker-store';
@@ -34,6 +42,9 @@ export interface StartedStream {
 
 export interface Served<T> extends FailoverSuccess<T> {
   plan: RoutePlan;
+  /** The output cap sent upstream for the model that answered. */
+  maxTokens: number;
+  capSource: CapSource;
 }
 
 export interface ChatServiceDeps {
@@ -43,6 +54,7 @@ export interface ChatServiceDeps {
   executor: FailoverExecutor;
   latencyP50: (spec: ModelSpec, kind: LatencyKind) => number | undefined;
   pricing: PricingStore;
+  caps: OutputCaps;
   now?: () => Date;
 }
 
@@ -64,8 +76,8 @@ export class ChatService {
     routing: RoutingHeaders,
   ): Promise<Served<{ completion: ChatCompletion; droppedParams: string[] }>> {
     ctx.outcome.stream = false;
-    const served = await this.serve(req, call, ctx, routing, 'total', (spec, c) =>
-      this.adapterFor(spec).complete(spec, req, c),
+    const served = await this.serve(req, call, ctx, routing, 'total', (spec, c, capped) =>
+      this.adapterFor(spec).complete(spec, capped, c),
     );
     ctx.timings.provider = ctx.timings.failover ?? 0;
     ctx.outcome.usage = served.value.completion.usage;
@@ -84,8 +96,8 @@ export class ChatService {
     routing: RoutingHeaders,
   ): Promise<Served<StartedStream>> {
     ctx.outcome.stream = true;
-    const served = await this.serve(req, call, ctx, routing, 'ttft', async (spec, c) => {
-      const stream = await this.adapterFor(spec).stream(spec, req, c);
+    const served = await this.serve(req, call, ctx, routing, 'ttft', async (spec, c, capped) => {
+      const stream = await this.adapterFor(spec).stream(spec, capped, c);
       const iterator = stream[Symbol.asyncIterator]();
       try {
         const first = await iterator.next();
@@ -112,9 +124,12 @@ export class ChatService {
     ctx: RequestContext,
     routing: RoutingHeaders,
     latencyKind: LatencyKind,
-    attempt: (spec: ModelSpec, call: CallContext) => Promise<T>,
+    /** `request` is the client's, with this candidate's output cap applied. */
+    attempt: (spec: ModelSpec, call: CallContext, request: ChatRequest) => Promise<T>,
   ): Promise<Served<T>> {
-    const { registry, policies, health, executor, pricing } = this.deps;
+    const { registry, policies, health, executor, pricing, caps } = this.deps;
+    const billing = ctx.billing;
+    if (!billing) throw new Error('the admission middleware must run before ChatService');
     const nowMs = this.now().getTime();
     let t = performance.now();
     const policy = policies.resolve(call.teamId, routing.route);
@@ -143,10 +158,39 @@ export class ChatService {
       ...(routing.chaos.ignored.length > 0 && { chaosIgnored: routing.chaos.ignored }),
     });
 
+    // Budget (§7.2): which candidates the team can afford, and at what cap.
+    // Full cap first; lowered caps after; the unaffordable are skipped.
+    const afford = planAffordable({
+      candidates: plan.candidates,
+      request: req,
+      inputTokens: inputTokenUpperBound(req),
+      headroom: billing.admission.headroom,
+      caps,
+      priceOf: (spec) => pricing.priceAt(spec, nowMs).price,
+    });
+    const capFor = new Map(afford.attempts.map((a) => [a.spec.id, a]));
+    const budgetPlan: RoutePlan = {
+      ...plan,
+      candidates: afford.attempts.map((a) => a.spec),
+      skipped: [
+        ...plan.skipped,
+        ...afford.unaffordable.map((s) => ({
+          model: s.id,
+          provider: s.provider,
+          reason: 'budget' as const,
+        })),
+      ],
+    };
+    if (budgetPlan.skipped.length > 0) ctx.outcome.skipped = budgetPlan.skipped;
+    if (plan.candidates.length > 0 && budgetPlan.candidates.length === 0) {
+      throw new BudgetExceededError([], budgetPlan.skipped);
+    }
+
     const attempts: AttemptRecord[] = [];
     const input: FailoverInput = {
       attempts,
-      plan,
+      plan: budgetPlan,
+      reserve: (spec) => billing.reserve(capFor.get(spec.id)!, spec),
       status,
       chaos: routing.chaos,
       call,
@@ -155,13 +199,17 @@ export class ChatService {
     };
     t = performance.now();
     try {
-      const served = await executor.run(input, attempt);
+      const served = await executor.run(input, (spec, c) =>
+        attempt(spec, c, withCap(req, capFor.get(spec.id)!)),
+      );
+      const cap = capFor.get(served.spec.id)!;
       Object.assign(ctx.outcome, {
         provider: served.spec.provider,
         model: served.spec.id,
         fallback: served.fallbackUsed,
+        maxTokens: { value: cap.maxTokens, source: cap.capSource },
       });
-      return { ...served, plan };
+      return { ...served, plan: budgetPlan, maxTokens: cap.maxTokens, capSource: cap.capSource };
     } catch (error) {
       if (error instanceof ProvidersRateLimitedError) {
         ctx.outcome.providersRateLimited = {
@@ -181,6 +229,15 @@ export class ChatService {
     if (!adapter) throw Errors.internal(`Provider ${spec.provider} is not configured.`);
     return adapter;
   }
+}
+
+/**
+ * The request sent for one candidate: the client's own cap untouched, or
+ * our default / lowered cap as max_completion_tokens (§7.2). Every attempt
+ * then has an output bound, so its reservation is an upper bound.
+ */
+function withCap(req: ChatRequest, cap: AffordableAttempt): ChatRequest {
+  return cap.capSource === 'client' ? req : { ...req, max_completion_tokens: cap.maxTokens };
 }
 
 /** Breaker state + 429 cooldown -> what the router needs to know. */

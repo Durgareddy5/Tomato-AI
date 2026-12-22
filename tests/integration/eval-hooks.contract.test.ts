@@ -23,6 +23,7 @@ import { ConfigPublisher } from '../../apps/backend/control-plane/src/common/eve
 import { ApiKeysService } from '../../apps/backend/control-plane/src/modules/api-keys/api-keys.service';
 import { TeamsService } from '../../apps/backend/control-plane/src/modules/teams/teams.service';
 import { createApp as createGateway } from '../../apps/backend/gateway/src/app';
+import { RedisBudgetStore } from '../../apps/backend/gateway/src/billing/budget-store';
 import { ConfigSubscriber } from '../../apps/backend/gateway/src/config/config-subscriber';
 import { PgApiKeyRepository } from '../../apps/backend/gateway/src/modules/auth/api-key.repository';
 import { AuthService } from '../../apps/backend/gateway/src/modules/auth/auth.service';
@@ -94,6 +95,7 @@ describe.skipIf(!hasInfra)('Phase 2: eval hooks, admin API, instant revocation',
         logger: silent,
         authService: auth,
         chatService: routing.chatService,
+        budgetStore: new RedisBudgetStore(redis),
         routingHeaders: routing.routingHeaders,
         registry,
         readinessChecks: {},

@@ -30,8 +30,18 @@ export function catalogPriceVersions(models: readonly ModelSpec[]): PriceVersion
   });
 }
 
-export async function catalogPricingStore(models: readonly ModelSpec[]): Promise<PricingStore> {
-  const store = new PricingStore(async () => catalogPriceVersions(models));
+/** model id -> USD per 1M tokens, replacing the catalog price (e.g. to give a mock model a cost). */
+export type PriceOverrides = Record<string, { inputPer1M: string; outputPer1M: string }>;
+
+export async function catalogPricingStore(
+  models: readonly ModelSpec[],
+  overrides: PriceOverrides = {},
+): Promise<PricingStore> {
+  const versions = catalogPriceVersions(models).map((v) => {
+    const o = overrides[v.model];
+    return o ? { ...v, price: { ...v.price, ...o, cachedInputPer1M: null } } : v;
+  });
+  const store = new PricingStore(async () => versions);
   await store.init(models, Date.now());
   return store;
 }

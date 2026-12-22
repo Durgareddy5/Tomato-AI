@@ -6,6 +6,7 @@ import {
   type ModelSpec,
   type ProviderErrorKind,
 } from '@tomato/providers';
+import { BudgetExceededError } from '../billing/budget-errors';
 import type { RoutePlan, SkipReason } from '../routing/router';
 import type { LatencyKind } from '../routing/latency-stats';
 import { modelKey, type HealthStore, type ModelStatus } from './breaker-store';
@@ -19,7 +20,9 @@ import type { RetryBudget } from './retry-budget';
  *   after the first byte reaches the client there is no fallback (§5.1).
  */
 
-export type AttemptOutcome = 'ok' | 'chaos' | 'probe_busy' | 'deadline' | ProviderErrorKind;
+/** 'budget': the team could not afford this model when it came to its turn (no call made). */
+export type AttemptOutcome =
+  'ok' | 'chaos' | 'probe_busy' | 'deadline' | 'budget' | ProviderErrorKind;
 
 export interface AttemptRecord {
   provider: string;
@@ -131,6 +134,12 @@ export interface FailoverInput {
    * whatever the outcome, including a ProviderError that is re-thrown.
    */
   attempts?: AttemptRecord[];
+  /**
+   * Reserves the team's budget for this candidate just before it is tried
+   * (§7.2). false = it does not fit what is left: the candidate is skipped
+   * (outcome 'budget'), not retried, not counted against the model's health.
+   */
+  reserve?: (spec: ModelSpec) => Promise<boolean>;
 }
 
 export class FailoverExecutor {
@@ -183,6 +192,19 @@ export class FailoverExecutor {
             injected: true,
           });
           continue; // never retried, never counted (§6.7 isolation)
+        }
+
+        // Before the probe: a refused reservation must not hold the single
+        // HALF-OPEN probe slot until it times out.
+        if (input.reserve && !(await input.reserve(spec))) {
+          attempts.push({
+            provider: spec.provider,
+            model: spec.id,
+            outcome: 'budget',
+            ms: 0,
+            retry: false,
+          });
+          continue;
         }
 
         const halfOpen = input.status.get(key)?.state === 'half_open';
@@ -278,8 +300,9 @@ export class FailoverExecutor {
   }
 
   /**
-   * 429 or 502 when no candidate served the request (§6.3).
-   * 429 only if EVERY candidate failed for provider capacity:
+   * 429 or 502 when no candidate served the request (§6.3, §7.2).
+   * 429 budget_exceeded if every attempt was refused by the team's budget.
+   * 429 providers_rate_limited only if EVERY candidate failed for provider capacity:
    * - every candidate was tried (none left untried, e.g. by the deadline),
    * - every attempt was a 429 (one 5xx, timeout, network error, chaos or
    *   busy probe anywhere keeps the 502),
@@ -292,8 +315,12 @@ export class FailoverExecutor {
     input: FailoverInput,
     attempts: AttemptRecord[],
     deadlineExceeded: boolean,
-  ): ProvidersRateLimitedError | AllProvidersFailedError {
+  ): ProvidersRateLimitedError | AllProvidersFailedError | BudgetExceededError {
     const { plan, status } = input;
+    // Every candidate tried was refused by the team's own budget: their 429.
+    if (!deadlineExceeded && attempts.length > 0 && attempts.every((a) => a.outcome === 'budget')) {
+      return new BudgetExceededError(attempts, plan.skipped);
+    }
     const healthSkips = plan.skipped.flatMap((s) =>
       HEALTH_REASONS.has(s.reason) && s.provider ? [{ ...s, provider: s.provider }] : [],
     );

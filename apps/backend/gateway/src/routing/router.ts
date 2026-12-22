@@ -27,7 +27,9 @@ export type SkipReason =
   | 'context_window'
   | 'max_output_tokens'
   | 'breaker_open'
-  | 'cooling_down';
+  | 'cooling_down'
+  /** Added after routing: the team's budget cannot cover this model (§7.2). */
+  | 'budget';
 
 export interface RouteInput {
   request: ChatRequest;

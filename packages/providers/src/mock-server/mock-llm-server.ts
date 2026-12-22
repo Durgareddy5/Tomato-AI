@@ -56,7 +56,12 @@ interface MockRequest {
   messages?: Array<{ role?: string; content?: unknown }>;
   tools?: Array<{ function?: { name?: string } }>;
   tool_choice?: unknown;
+  max_completion_tokens?: number;
+  max_tokens?: number;
 }
+
+/** How many recent request bodies `received` keeps. */
+const RECEIVED_KEPT = 50;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -67,11 +72,14 @@ export interface MockLlmServer {
   close(): Promise<void>;
   configure(options: Partial<MockLlmOptions>): void;
   readonly stats: { requests: number; byModel: Record<string, number> };
+  /** The most recent chat request bodies, oldest first (tests check what the gateway sent). */
+  readonly received: ReadonlyArray<Record<string, unknown>>;
 }
 
 export function createMockLlmServer(initial: Partial<MockLlmOptions> = {}): MockLlmServer {
   let options: MockLlmOptions = { ...DEFAULT_MOCK_OPTIONS, ...initial };
   const stats = { requests: 0, byModel: {} as Record<string, number> };
+  const received: Array<Record<string, unknown>> = [];
   const openSockets = new Set<Socket>();
 
   const server = createServer((req, res) => {
@@ -109,6 +117,8 @@ export function createMockLlmServer(initial: Partial<MockLlmOptions> = {}): Mock
     }
 
     const body = (await readJson(req)) as MockRequest;
+    received.push(body as Record<string, unknown>);
+    if (received.length > RECEIVED_KEPT) received.shift();
     const model = body.model ?? 'mock-fast';
     stats.requests++;
     stats.byModel[model] = (stats.byModel[model] ?? 0) + 1;
@@ -156,7 +166,7 @@ export function createMockLlmServer(initial: Partial<MockLlmOptions> = {}): Mock
               content: answer.toolCall ? null : answer.words.join(''),
               ...(answer.toolCall && { tool_calls: [answer.toolCall] }),
             },
-            finish_reason: answer.toolCall ? 'tool_calls' : 'stop',
+            finish_reason: answer.finishReason,
           },
         ],
         usage: answer.usage,
@@ -205,7 +215,7 @@ export function createMockLlmServer(initial: Partial<MockLlmOptions> = {}): Mock
       await write('data: [DONE]\n\n');
       return res.end();
     }
-    await write(chunk({}, answer.toolCall ? 'tool_calls' : 'stop'));
+    await write(chunk({}, answer.finishReason));
     await write(
       `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [], usage: answer.usage })}\n\n`,
     );
@@ -216,6 +226,7 @@ export function createMockLlmServer(initial: Partial<MockLlmOptions> = {}): Mock
   return {
     server,
     stats,
+    received,
     configure(next) {
       options = { ...options, ...next };
     },
@@ -232,7 +243,13 @@ export function createMockLlmServer(initial: Partial<MockLlmOptions> = {}): Mock
   };
 }
 
+/**
+ * Like a real provider, honours the output cap: an answer longer than
+ * max_completion_tokens (or max_tokens) is cut there with finish_reason
+ * "length"; a tool call that does not fit gets its arguments cut mid-JSON.
+ */
 function buildAnswer(body: MockRequest, tokens: number) {
+  const cap = body.max_completion_tokens ?? body.max_tokens;
   const messages = body.messages ?? [];
   const promptChars = messages.reduce((n, m) => n + JSON.stringify(m.content ?? '').length, 0);
   const prompt_tokens = Math.max(1, Math.ceil(promptChars / 4));
@@ -246,21 +263,31 @@ function buildAnswer(body: MockRequest, tokens: number) {
       (typeof forced === 'object' && forced?.function?.name) ||
       body.tools?.[0]?.function?.name ||
       'tool';
+    const TOOL_CALL_TOKENS = 8;
+    const cut = cap !== undefined && cap < TOOL_CALL_TOKENS;
+    const completion = cut ? cap : TOOL_CALL_TOKENS;
     return {
       words: [] as string[],
       toolCall: {
         id: `call_mock_${Math.random().toString(36).slice(2, 10)}`,
         type: 'function' as const,
-        function: { name, arguments: '{}' },
+        function: { name, arguments: cut ? '{"order_id": "TMT' : '{}' },
       },
-      usage: { prompt_tokens, completion_tokens: 8, total_tokens: prompt_tokens + 8 },
+      finishReason: cut ? ('length' as const) : ('tool_calls' as const),
+      usage: {
+        prompt_tokens,
+        completion_tokens: completion,
+        total_tokens: prompt_tokens + completion,
+      },
     };
   }
 
-  const words = Array.from({ length: tokens }, (_, i) => (i === 0 ? 'Mock' : ` token${i}`));
+  const full = Array.from({ length: tokens }, (_, i) => (i === 0 ? 'Mock' : ` token${i}`));
+  const words = cap !== undefined && cap < full.length ? full.slice(0, cap) : full;
   return {
     words,
     toolCall: undefined,
+    finishReason: words.length < full.length ? ('length' as const) : ('stop' as const),
     usage: {
       prompt_tokens,
       completion_tokens: words.length,

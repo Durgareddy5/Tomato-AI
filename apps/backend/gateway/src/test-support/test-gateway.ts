@@ -11,7 +11,9 @@ import type { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
 import { createApp } from '../app';
 import { NO_BUDGETS } from '../billing/budget-limits';
-import { catalogPricingStore } from './catalog-prices';
+import { InMemoryBudgetStore } from '../billing/budget-store.memory';
+import { OutputCaps } from '../billing/output-caps';
+import { catalogPricingStore, type PriceOverrides } from './catalog-prices';
 import type { ApiKeyRepository } from '../modules/auth/api-key.repository';
 import { AuthService } from '../modules/auth/auth.service';
 import type { ApiKeyRecord } from '../modules/auth/auth.model';
@@ -32,7 +34,8 @@ export class InMemoryApiKeyRepository implements ApiKeyRepository {
   add(record: Partial<ApiKeyRecord> = {}): string {
     const { key, prefix } = generateApiKey();
     this.records.set(hashApiKey(key, PEPPER), {
-      keyId: 'key-1',
+      // Unique per key, like real keys: each has its own RPM window.
+      keyId: `key-${this.records.size + 1}`,
       keyPrefix: prefix,
       keyStatus: 'active',
       teamId: 'team-1',
@@ -74,6 +77,7 @@ export async function createTestRouting(
   registry: ProviderRegistry,
   policyList: RoutingPolicy[] = [MOCK_PLATFORM_POLICY],
   logger?: Logger,
+  priceOverrides: PriceOverrides = {},
 ) {
   const policies = new PolicyStore(async () => policyList);
   await policies.init();
@@ -103,13 +107,16 @@ export async function createTestRouting(
     health,
     executor,
     latencyP50: () => undefined,
-    pricing: await catalogPricingStore(registry.catalog.list()),
+    pricing: await catalogPricingStore(registry.catalog.list(), priceOverrides),
+    caps: new OutputCaps({ defaultCap: 4096, byModel: {} }, registry.catalog.models),
   });
+  const budgetStore = new InMemoryBudgetStore();
   // Chaos may target the mock provider here: the only provider tests have.
   const routingHeaders: RoutingHeaderOptions = { chaosEnabled: true, chaosProviders: ['mock'] };
   return {
     policies,
     chatService,
+    budgetStore,
     routingHeaders,
     health,
     latencySamples,
@@ -122,7 +129,9 @@ export async function createTestRouting(
 }
 
 /** A real gateway (Express + real HTTP) in front of the real mock LLM. */
-export async function startTestGateway(options: { policies?: RoutingPolicy[] } = {}) {
+export async function startTestGateway(
+  options: { policies?: RoutingPolicy[]; priceOverrides?: PriceOverrides } = {},
+) {
   const mock = createMockLlmServer({ firstTokenMs: 5, tokenDelayMs: 1, tokens: 12 });
   const mockUrl = await mock.listen();
 
@@ -140,11 +149,17 @@ export async function startTestGateway(options: { policies?: RoutingPolicy[] } =
     mockBaseUrl: mockUrl,
     signatureStore: new InMemoryThoughtSignatureStore(),
   });
-  const routing = await createTestRouting(registry, options.policies, logger);
+  const routing = await createTestRouting(
+    registry,
+    options.policies,
+    logger,
+    options.priceOverrides,
+  );
   const app = createApp({
     logger,
     authService: new AuthService(keys, { pepper: PEPPER }),
     chatService: routing.chatService,
+    budgetStore: routing.budgetStore,
     routingHeaders: routing.routingHeaders,
     registry,
     readinessChecks: { fake: async () => {} },
@@ -158,6 +173,7 @@ export async function startTestGateway(options: { policies?: RoutingPolicy[] } =
     mock,
     keys,
     logs,
+    budgetStore: routing.budgetStore,
     health: routing.health,
     latencySamples: routing.latencySamples,
     resetResilience: routing.resetResilience,

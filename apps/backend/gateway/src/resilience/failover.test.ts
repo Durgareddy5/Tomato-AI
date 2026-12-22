@@ -6,6 +6,7 @@ import {
   type ModelSpec,
 } from '@tomato/providers';
 import { describe, expect, it, vi } from 'vitest';
+import { BudgetExceededError } from '../billing/budget-errors';
 import type { RoutePlan } from '../routing/router';
 import { InMemoryHealthStore, modelKey } from './breaker-store';
 import { NO_CHAOS, type ChaosSpec } from './chaos';
@@ -465,5 +466,84 @@ describe('all candidates rate limited -> 429, anything else -> 502 (§6.3)', () 
     const p = plan([], [{ model: 'openai/gpt-oss-20b', provider: 'groq', reason: 'breaker_open' }]);
     const e = await failure(executor.run(input(p), scripted({}).fn));
     expect(e).toBeInstanceOf(AllProvidersFailedError);
+  });
+});
+
+describe('budget reservation per attempt (§7.2)', () => {
+  /** A reserve hook that refuses the listed models and records every call. */
+  const reserving = (refuse: string[]) => {
+    const reserved: string[] = [];
+    const reserve = async (s: ModelSpec) => {
+      reserved.push(s.id);
+      return !refuse.includes(s.id);
+    };
+    return { reserve, reserved };
+  };
+
+  it('a candidate the team cannot afford is skipped without a call; the next one serves', async () => {
+    const { executor, input, retryBudget } = setup();
+    const { reserve, reserved } = reserving(['openai/gpt-oss-20b']);
+    const { fn, calls } = scripted({});
+    const result = await executor.run(input(plan([GROQ_20B, GEMINI_LITE]), { reserve }), fn);
+    expect(reserved).toEqual(['openai/gpt-oss-20b', 'gemini-3.1-flash-lite']);
+    expect(calls).toEqual(['gemini-3.1-flash-lite']);
+    expect(result.attempts.map((a) => [a.model, a.outcome])).toEqual([
+      ['openai/gpt-oss-20b', 'budget'],
+      ['gemini-3.1-flash-lite', 'ok'],
+    ]);
+    // Not a provider request: groq's retry budget is the untouched floor.
+    let retries = 0;
+    while (retryBudget.tryRetry('groq')) retries++;
+    expect(retries).toBe(5);
+  });
+
+  it('every candidate refused -> BudgetExceededError (429 budget_exceeded)', async () => {
+    const { executor, input } = setup();
+    const { reserve } = reserving(['openai/gpt-oss-20b', 'gemini-3.1-flash-lite']);
+    const e = await executor
+      .run(input(plan([GROQ_20B, GEMINI_LITE]), { reserve }), scripted({}).fn)
+      .catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(BudgetExceededError);
+    expect((e as BudgetExceededError).attempts.map((a) => a.outcome)).toEqual(['budget', 'budget']);
+  });
+
+  it('a refusal mixed with a provider failure stays a 502', async () => {
+    const { executor, input } = setup();
+    const { reserve } = reserving(['gemini-3.1-flash-lite']);
+    const unavailable = () => err(GROQ_20B, 'server', { status: 503 });
+    // Twice: a 503 is retried once on the same model before moving on.
+    const { fn } = scripted({ 'openai/gpt-oss-20b': [unavailable(), unavailable()] });
+    const e = await executor
+      .run(input(plan([GROQ_20B, GEMINI_LITE]), { reserve }), fn)
+      .catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(AllProvidersFailedError);
+  });
+
+  it('a chaos-failed candidate reserves nothing', async () => {
+    const { executor, input } = setup();
+    const { reserve, reserved } = reserving([]);
+    const chaos: ChaosSpec = { failProviders: new Set(['groq']), ignored: [] };
+    await executor.run(input(plan([GROQ_20B, GEMINI_LITE]), { reserve, chaos }), scripted({}).fn);
+    expect(reserved).toEqual(['gemini-3.1-flash-lite']);
+  });
+
+  it('a refused HALF-OPEN candidate does not take the probe slot', async () => {
+    const { executor, input, health } = setup();
+    const key = modelKey('groq', 'openai/gpt-oss-20b');
+    const status = new Map([[key, { state: 'half_open' as const, coolingDown: false }]]);
+    const { reserve } = reserving(['openai/gpt-oss-20b']);
+    await executor.run(input(plan([GROQ_20B, GEMINI_LITE]), { reserve, status }), scripted({}).fn);
+    expect(await health.tryAcquireProbe(key, 10_000)).toBe(true); // still free
+  });
+
+  it('a retry on the same model keeps its reservation (reserved once)', async () => {
+    const { executor, input } = setup();
+    const { reserve, reserved } = reserving([]);
+    const { fn, calls } = scripted({
+      'openai/gpt-oss-20b': [err(GROQ_20B, 'rate_limit', { status: 429, retryAfterMs: 500 })],
+    });
+    await executor.run(input(plan([GROQ_20B, GEMINI_LITE]), { reserve }), fn);
+    expect(calls).toEqual(['openai/gpt-oss-20b', 'openai/gpt-oss-20b']);
+    expect(reserved).toEqual(['openai/gpt-oss-20b']);
   });
 });

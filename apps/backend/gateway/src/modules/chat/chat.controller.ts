@@ -103,6 +103,9 @@ function responseHeaders(served: Served<unknown>, droppedParams: string[]): Reco
     'x-tomato-model': served.spec.id,
     'x-tomato-fallback': String(served.fallbackUsed),
     'x-tomato-attempts': formatAttempts(served.attempts),
+    // The output cap sent upstream: the client's, our default, or lowered to fit the budget.
+    'x-tomato-max-tokens': String(served.maxTokens),
+    'x-tomato-max-tokens-source': served.capSource,
     ...(droppedParams.length > 0 && { 'x-tomato-dropped-params': droppedParams.join(',') }),
   };
 }

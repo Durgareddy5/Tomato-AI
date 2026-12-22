@@ -2,6 +2,8 @@ import { newRequestId } from '@tomato/core';
 import type { Logger } from '@tomato/observability';
 import type { Usage } from '@tomato/providers';
 import type { NextFunction, Request, Response } from 'express';
+import type { CapSource } from '../../billing/affordability';
+import type { BillingSession } from '../../billing/billing-session';
 import type { AttemptRecord } from '../../resilience/failover';
 import type { RoutePlan } from '../../routing/router';
 
@@ -37,6 +39,8 @@ export interface RequestOutcome {
   chaos?: string[];
   chaosIgnored?: string[];
   stream?: boolean;
+  /** The output cap sent upstream and where it came from (§7.2, §15A). */
+  maxTokens?: { value: number; source: CapSource };
   usage?: Usage;
   finishReason?: string | null;
   errorKind?: string;
@@ -53,6 +57,8 @@ export interface RequestContext {
   outcome: RequestOutcome;
   /** Aborted when the client disconnects: cancels the upstream call. */
   abort: AbortController;
+  /** Budget state; set by the admission middleware on metered routes. */
+  billing?: BillingSession;
   /** Milliseconds since the request arrived. */
   elapsed(): number;
 }

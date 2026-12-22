@@ -16,6 +16,7 @@ const app = createApp({
   logger,
   authService: container.authService,
   chatService: container.chatService,
+  budgetStore: container.budgetStore,
   routingHeaders: container.routingHeaders,
   registry: container.registry,
   readinessChecks: container.readinessChecks,

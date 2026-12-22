@@ -10,6 +10,8 @@ import type { GatewayEnv } from './config/env';
 import { PgApiKeyRepository } from './modules/auth/api-key.repository';
 import { AuthService } from './modules/auth/auth.service';
 import type { RoutingHeaderOptions } from './modules/chat/chat.headers';
+import { RedisBudgetStore } from './billing/budget-store';
+import { OutputCaps } from './billing/output-caps';
 import { PricingStore } from './billing/pricing-store';
 import { loadPriceVersions } from './billing/pricing.repository';
 import { ChatService } from './modules/chat/chat.service';
@@ -69,7 +71,16 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
     executor,
     latencyP50: (spec, kind) => latency.p50(spec, kind),
     pricing,
+    caps: new OutputCaps(
+      {
+        defaultCap: env.DEFAULT_MAX_OUTPUT_TOKENS,
+        byModel: env.DEFAULT_MAX_OUTPUT_TOKENS_BY_MODEL,
+      },
+      registry.catalog.models,
+    ),
   });
+  // Rate limits and budgets (§7): atomic Lua scripts in Redis.
+  const budgetStore = new RedisBudgetStore(redis);
   const routingHeaders: RoutingHeaderOptions = {
     chaosEnabled: env.ENABLE_CHAOS_HEADER,
     // Exactly the list GET /api/eval/providers returns (§16).
@@ -88,6 +99,7 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
     registry,
     authService,
     chatService,
+    budgetStore,
     routingHeaders,
     /** Loads what must be in memory before the first request. */
     async start() {

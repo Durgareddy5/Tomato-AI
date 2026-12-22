@@ -1,4 +1,5 @@
-import { AppError } from '@tomato/core';
+import { AppError, Errors } from '@tomato/core';
+import { BudgetExceededError } from '../../billing/budget-errors';
 import {
   AllProvidersFailedError,
   NoCapableModelError,
@@ -31,6 +32,11 @@ export function providersRateLimited(retryAfterMs: number, cause?: unknown): App
  * tried without the body leaking provider details.
  */
 export function failoverErrorToAppError(error: unknown): AppError | undefined {
+  if (error instanceof BudgetExceededError) {
+    return Errors.budgetExceeded(
+      "This team's budget does not cover this request for the current period (IST).",
+    );
+  }
   if (error instanceof ProvidersRateLimitedError) {
     return providersRateLimited(error.retryAfterMs, error);
   }
