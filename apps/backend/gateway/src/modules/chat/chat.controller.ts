@@ -93,6 +93,8 @@ export class ChatController {
       const appError = toClientError(error);
       ctx.outcome.errorKind =
         error instanceof ProviderError ? error.kind : (appError.code ?? 'internal');
+      ctx.outcome.errorCode = appError.code ?? appError.type;
+      ctx.outcome.streamFailed = true;
       this.logger.warn(
         {
           requestId: ctx.requestId,

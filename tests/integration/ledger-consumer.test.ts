@@ -23,7 +23,12 @@ import {
   type RunInTransaction,
 } from '../../apps/backend/trace-worker/src/modules/ledger/ledger-consumer';
 import { RedisBudgetStore } from '../../apps/backend/gateway/src/billing/budget-store';
-import { TEST_UUID_PREFIX, testUuid } from '../../apps/backend/gateway/src/test-support/test-ids';
+import {
+  TEST_FILE_TAG,
+  TEST_SCOPE,
+  testRequestId,
+  testUuid,
+} from '../../apps/backend/gateway/src/test-support/test-ids';
 import { hasInfra, integrationEnv } from './infra';
 
 /**
@@ -72,7 +77,8 @@ describe.skipIf(!hasInfra)('ledger consumer (real Redis + Postgres)', () => {
     client.release();
     await pool.end();
     const keys = [...streams, ...streams.map(deadLetterStream)];
-    for (const pattern of [`budget:${TEST_UUID_PREFIX}-*`, 'settle:test-*']) {
+    // Only this file's keys: other suites share Redis and may still be running.
+    for (const pattern of [`budget:${TEST_SCOPE}-*`, `settle:test-${TEST_FILE_TAG}-*`]) {
       for await (const batch of redis.scanStream({ match: pattern, count: 500 })) {
         keys.push(...(batch as string[]));
       }
@@ -145,7 +151,7 @@ describe.skipIf(!hasInfra)('ledger consumer (real Redis + Postgres)', () => {
 
   /** One request through the real store: reserve, then settle with a charge. */
   async function request(store: RedisBudgetStore, c?: UsageCharge) {
-    const r = { teamId: testUuid(), keyId: testUuid(), requestId: `test-${randomUUID()}` };
+    const r = { teamId: testUuid(), keyId: testUuid(), requestId: testRequestId() };
     await store.reserve({
       ...r,
       microInr: 600_000n,
@@ -182,7 +188,7 @@ describe.skipIf(!hasInfra)('ledger consumer (real Redis + Postgres)', () => {
     const r = await request(store, charge());
     expect(await redis.xlen(stream)).toBe(2); // reserve + settle
 
-    expect(await c.readNew()).toEqual({ written: 2, deadLettered: 0, pending: 0 });
+    expect(await c.readNew()).toEqual({ written: 2, deadLettered: 0, dropped: 0, pending: 0 });
     expect(await ledgerRows(r.requestId)).toEqual([{ cost_inr: '0.0026680839480000' }]);
     expect(await reservationStatus(r.requestId)).toBe('settled');
     expect(await redis.xlen(stream)).toBe(0);
@@ -195,7 +201,7 @@ describe.skipIf(!hasInfra)('ledger consumer (real Redis + Postgres)', () => {
     await redis.xadd(stream, '*', 'other', 'field');
     const r = await request(store, charge());
 
-    expect(await c.readNew()).toEqual({ written: 2, deadLettered: 2, pending: 0 });
+    expect(await c.readNew()).toEqual({ written: 2, deadLettered: 2, dropped: 0, pending: 0 });
     expect(await ledgerRows(r.requestId)).toHaveLength(1);
     const dead = await redis.xrange(deadLetterStream(stream), '-', '+');
     expect(dead).toHaveLength(2);
@@ -215,7 +221,7 @@ describe.skipIf(!hasInfra)('ledger consumer (real Redis + Postgres)', () => {
     );
     const good2 = await request(store, charge());
 
-    expect(await c.readNew()).toEqual({ written: 5, deadLettered: 1, pending: 0 });
+    expect(await c.readNew()).toEqual({ written: 5, deadLettered: 1, dropped: 0, pending: 0 });
     expect(await ledgerRows(good1.requestId)).toHaveLength(1);
     expect(await ledgerRows(good2.requestId)).toHaveLength(1);
     expect(await ledgerRows(bad.requestId)).toEqual([]);
@@ -235,11 +241,11 @@ describe.skipIf(!hasInfra)('ledger consumer (real Redis + Postgres)', () => {
     });
     const r = await request(store, charge());
 
-    expect(await c.readNew()).toEqual({ written: 0, deadLettered: 0, pending: 2 });
+    expect(await c.readNew()).toEqual({ written: 0, deadLettered: 0, dropped: 0, pending: 2 });
     expect(await ledgerRows(r.requestId)).toEqual([]);
     expect(await pendingCount(stream)).toBe(2);
 
-    expect(await c.claimStale()).toEqual({ written: 2, deadLettered: 0, pending: 0 });
+    expect(await c.claimStale()).toEqual({ written: 2, deadLettered: 0, dropped: 0, pending: 0 });
     expect(await ledgerRows(r.requestId)).toHaveLength(1);
     expect(await pendingCount(stream)).toBe(0);
     expect(await redis.xlen(stream)).toBe(0);
@@ -264,7 +270,7 @@ describe.skipIf(!hasInfra)('ledger consumer (real Redis + Postgres)', () => {
     }
 
     const b = consumer('worker-b');
-    expect(await b.claimStale()).toEqual({ written: 2, deadLettered: 0, pending: 0 });
+    expect(await b.claimStale()).toEqual({ written: 2, deadLettered: 0, dropped: 0, pending: 0 });
     expect(await ledgerRows(r.requestId)).toHaveLength(1); // idempotent: not charged twice
     expect(await pendingCount(stream)).toBe(0);
   });
@@ -287,6 +293,7 @@ describe.skipIf(!hasInfra)('ledger consumer (real Redis + Postgres)', () => {
     expect(await consumer('worker-b').claimStale()).toEqual({
       written: 0,
       deadLettered: 0,
+      dropped: 0,
       pending: 0,
     });
     expect(await pendingCount(stream)).toBe(0);
@@ -310,7 +317,7 @@ describe.skipIf(!hasInfra)('ledger consumer (real Redis + Postgres)', () => {
     });
     await c.ensureGroup();
     await c.ensureGroup(); // a second worker starting: the existing group is kept
-    expect(await c.readNew()).toEqual({ written: 2, deadLettered: 0, pending: 0 });
+    expect(await c.readNew()).toEqual({ written: 2, deadLettered: 0, dropped: 0, pending: 0 });
     expect(await ledgerRows(r.requestId)).toHaveLength(1);
   });
 });

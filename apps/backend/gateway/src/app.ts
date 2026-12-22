@@ -16,6 +16,8 @@ import type { RoutingHeaderOptions } from './modules/chat/chat.headers';
 import type { ChatService } from './modules/chat/chat.service';
 import { healthRoutes, type ReadinessCheck } from './modules/health/health.routes';
 import { modelsRoutes } from './modules/models/models.routes';
+import { buildTraceEvent } from './tracing/trace-builder';
+import type { TraceSink } from './tracing/trace-publisher';
 import './shared/types/express.d';
 
 export interface GatewayDeps {
@@ -32,7 +34,12 @@ export interface GatewayDeps {
   readinessChecks: Record<string, ReadinessCheck>;
   isShuttingDown?: () => boolean;
   trustProxyHops?: number;
+  /** Where each chat request's trace goes (§10.3); none = no tracing. */
+  traces?: TraceSink;
 }
+
+/** The traced endpoint: every request to it, whatever its outcome (§10.1). */
+const TRACED_PATH = '/v1/chat/completions';
 
 /**
  * Builds the Express app from its dependencies. No I/O happens here, so tests
@@ -44,7 +51,30 @@ export function createApp(deps: GatewayDeps): Express {
   app.set('etag', false);
   app.set('trust proxy', deps.trustProxyHops ?? 0);
 
-  app.use(requestContext(deps.logger));
+  const { traces, logger } = deps;
+  app.use(
+    requestContext(logger, {
+      ...(traces && {
+        onFinalized: (req, res, end) => {
+          if (req.method !== 'POST' || req.ctx.path !== TRACED_PATH) return;
+          const built = buildTraceEvent({
+            ctx: req.ctx,
+            auth: req.auth,
+            httpStatus: res.statusCode,
+            headersSent: res.headersSent,
+            end,
+          });
+          if (built.ok) traces.publish(built.event);
+          // A bug, never the client's fault: keep the details, drop the trace.
+          else
+            logger.error(
+              { requestId: req.ctx.requestId, issues: built.issues },
+              'invalid trace dropped',
+            );
+        },
+      }),
+    }),
+  );
   app.use(helmet());
 
   app.use(healthRoutes(deps.readinessChecks, deps.isShuttingDown ?? (() => false)));

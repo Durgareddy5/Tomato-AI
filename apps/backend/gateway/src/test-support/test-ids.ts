@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 
 /**
  * Test team and key ids are real UUIDs (the ledger columns and the usage
@@ -10,8 +10,24 @@ import { createHash, randomUUID } from 'node:crypto';
  */
 export const TEST_UUID_PREFIX = 'eeeeeeee';
 
-/** A random v4 UUID with the test prefix. */
-export const testUuid = (): string => `${TEST_UUID_PREFIX}${randomUUID().slice(8)}`;
+/**
+ * Random per test FILE: vitest runs each file in its own isolated worker,
+ * so this module (and this value) is created once per file. Integration
+ * suites share one Redis and run in parallel; each deletes only the keys
+ * of its own file (`budget:${TEST_SCOPE}-*`), never another suite's while
+ * that one is still running. (Two files draw the same tag with chance
+ * 1 in 65,536.)
+ */
+export const TEST_FILE_TAG = randomBytes(2).toString('hex');
+
+/** The start of every test UUID this file creates: `eeeeeeee-<tag>`. */
+export const TEST_SCOPE = `${TEST_UUID_PREFIX}-${TEST_FILE_TAG}`;
+
+/** A random v4 UUID with the test prefix and this file's tag. */
+export const testUuid = (): string => `${TEST_SCOPE}${randomUUID().slice(13)}`;
+
+/** A request id of this file: `test-<tag>-<uuid>` (settle markers are keyed on it). */
+export const testRequestId = (): string => `test-${TEST_FILE_TAG}-${randomUUID()}`;
 
 /** The same UUID for the same name, every run (v5-style layout, SHA-256 based). */
 export function namedTestUuid(name: string): string {

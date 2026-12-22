@@ -59,6 +59,8 @@ export interface BillingOutcome {
   promptTokens?: number;
   cachedPromptTokens?: number;
   completionTokens?: number;
+  /** Part of completionTokens (§7.3), as recorded in the ledger. */
+  reasoningTokens?: number;
   costUsd?: string;
   costInr?: string;
   /** Provider usage was missing: tokens are an o200k estimate. */
@@ -216,6 +218,7 @@ export class BillingSession {
         status: 'settled',
         pricingId: charge.ledger.pricingId,
         ...charge.tokens,
+        reasoningTokens: charge.ledger.reasoningTokens,
         costUsd: charge.ledger.costUsd,
         costInr: charge.ledger.costInr,
         estimated: charge.ledger.estimated,

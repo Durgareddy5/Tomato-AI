@@ -1,4 +1,4 @@
-import { Errors, hashApiKey, isWellFormedApiKey } from '@tomato/core';
+import { apiKeyDisplayPrefix, Errors, hashApiKey, isWellFormedApiKey } from '@tomato/core';
 import type { ApiKeyRepository } from './api-key.repository';
 import type { ApiKeyRecord, AuthContext } from './auth.model';
 
@@ -108,6 +108,17 @@ export class AuthService {
     this.cache.delete(keyHash); // re-insert at the end
     this.cache.set(keyHash, { record, expiresAt: this.now() + this.ttlMs });
   }
+}
+
+/**
+ * The public prefix of the presented key, for the trace of a failed
+ * authentication. Only for a well-formed Tomato key: anything else (a typo,
+ * another service's secret pasted by mistake) is never recorded, not even
+ * in part.
+ */
+export function presentedKeyPrefix(authorization: string | undefined): string | undefined {
+  const key = parseBearer(authorization);
+  return key && isWellFormedApiKey(key) ? apiKeyDisplayPrefix(key) : undefined;
 }
 
 function parseBearer(header: string | undefined): string | undefined {

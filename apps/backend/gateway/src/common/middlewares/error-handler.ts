@@ -26,9 +26,11 @@ export function errorHandler(logger: Logger) {
     }
 
     const appError = toClientError(error);
-    if (ctx)
+    if (ctx) {
       ctx.outcome.errorKind =
         error instanceof ProviderError ? error.kind : (appError.code ?? appError.type);
+      ctx.outcome.errorCode = appError.code ?? appError.type;
+    }
 
     const level = appError.status >= 500 ? 'error' : 'warn';
     logger[level](

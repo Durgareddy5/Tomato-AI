@@ -99,6 +99,7 @@ describe('the charge is the provider’s usage, exactly', () => {
       promptTokens: usage.prompt_tokens,
       cachedPromptTokens: 0,
       completionTokens: usage.completion_tokens,
+      reasoningTokens: 0, // the mock reports none
       costUsd: exact.usd,
       costInr: exact.inr,
       estimated: false,

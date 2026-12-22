@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "Async consumer: the usage stream into the Postgres ledger, and budget reconciliation.",
+  "description": "Async consumers: the usage stream into the Postgres ledger, the traces stream into obs.* (traces and rollups), and budget reconciliation.",
   "scripts": {
     "dev": "tsx watch --env-file-if-exists=../../../.env src/worker.ts",
     "start": "tsx --env-file-if-exists=../../../.env src/worker.ts",

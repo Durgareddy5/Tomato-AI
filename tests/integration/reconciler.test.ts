@@ -10,7 +10,7 @@ import { createLogger } from '@tomato/observability';
 import { Writable } from 'node:stream';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { RedisBudgetStore } from '../../apps/backend/gateway/src/billing/budget-store';
-import { TEST_UUID_PREFIX, testUuid } from '../../apps/backend/gateway/src/test-support/test-ids';
+import { TEST_SCOPE, testUuid } from '../../apps/backend/gateway/src/test-support/test-ids';
 import {
   EXCESS_WARN_AFTER_RUNS,
   RECONCILE_LOCK,
@@ -71,7 +71,8 @@ describe.skipIf(!hasInfra)('budget reconciliation (real Redis + Postgres)', () =
     client.release();
     await pool.end();
     const keys: string[] = [];
-    for (const pattern of [`budget:${TEST_UUID_PREFIX}-*`, `rl:${TEST_UUID_PREFIX}-*`]) {
+    // Only this file's keys: other suites share Redis and may still be running.
+    for (const pattern of [`budget:${TEST_SCOPE}-*`, `rl:${TEST_SCOPE}-*`]) {
       for await (const batch of redis.scanStream({ match: pattern, count: 500 })) {
         keys.push(...(batch as string[]));
       }

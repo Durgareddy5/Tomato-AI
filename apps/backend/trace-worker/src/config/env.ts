@@ -21,6 +21,18 @@ export const traceWorkerEnvSchema = baseEnvSchema.extend({
   LEDGER_CLAIM_IDLE_MS: ms(60_000, 1_000),
   /** How often budget counters are reconciled against the ledger. */
   RECONCILE_EVERY_MS: ms(60_000, 1_000),
+
+  // Traces (§10.3): the `traces` stream into obs.traces and the rollups.
+  /** Trace entries read per batch (one Postgres transaction each). */
+  TRACE_BATCH_SIZE: z.coerce.number().int().min(1).max(1000).default(100),
+  TRACE_BLOCK_MS: ms(2_000, 1),
+  TRACE_CLAIM_IDLE_MS: ms(60_000, 1_000),
+  /** Days of raw traces kept (whole daily partitions are dropped after). */
+  TRACE_RETENTION_DAYS: z.coerce.number().int().min(1).max(366).default(30),
+  /** Days of per-minute rollups kept. */
+  ROLLUP_RETENTION_DAYS: z.coerce.number().int().min(1).max(3660).default(90),
+  /** How often partitions are created ahead and retention is applied. */
+  TRACE_MAINTAIN_EVERY_MS: ms(3_600_000, 60_000),
 });
 
 export type TraceWorkerEnv = z.infer<typeof traceWorkerEnvSchema>;

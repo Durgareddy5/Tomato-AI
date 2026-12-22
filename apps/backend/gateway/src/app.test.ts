@@ -270,7 +270,13 @@ describe('HTTP edges', () => {
     const line = await gw.finalLog(response.headers.get('x-tomato-request-id') ?? '');
     const timings = line.timings as Record<string, number>;
     expect(timings.provider_ttft).toBeGreaterThan(0);
-    expect(timings.overhead_ttft).toBeGreaterThanOrEqual(0);
-    expect(timings.overhead_ttft).toBeLessThan(50);
+    // Overhead = time to the first byte minus the provider's share, never
+    // negative. (An upper bound in wall-clock ms would fail on a busy CI
+    // machine; speed under load is the load test's job, Phase 12.) The log
+    // rounds each timing to 0.1 ms, so three rounded values agree to 0.15 ms.
+    const { gateway_ttft: ttft, provider_ttft: provider, overhead_ttft: overhead } = timings;
+    expect(overhead).toBeGreaterThanOrEqual(0);
+    expect(Math.abs(overhead! - (ttft! - provider!))).toBeLessThanOrEqual(0.15 + 1e-9);
+    expect(overhead).toBeLessThanOrEqual(ttft!);
   });
 });

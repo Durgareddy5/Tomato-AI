@@ -1,9 +1,12 @@
-import { USAGE_STREAM } from '@tomato/core';
+import { TRACE_STREAM, USAGE_STREAM } from '@tomato/core';
 import { createPgPool, createRedis, withTransaction } from '@tomato/db';
 import type { Logger } from '@tomato/observability';
 import type { TraceWorkerEnv } from './config/env';
 import { LedgerConsumer } from './modules/ledger/ledger-consumer';
 import { Reconciler } from './modules/reconcile/reconciler';
+import { TraceConsumer } from './modules/traces/trace-consumer';
+import { TraceMaintenance } from './modules/traces/trace-maintenance';
+import { TracePartitions } from './modules/traces/trace-partitions';
 
 export function createContainer(env: TraceWorkerEnv, logger: Logger) {
   const pg = createPgPool({
@@ -30,13 +33,49 @@ export function createContainer(env: TraceWorkerEnv, logger: Logger) {
   // Under lock:reconcile, so with several workers one of them runs each time.
   const reconciler = new Reconciler({ redis, db: pg, logger });
 
+  // Traces: a blocking connection of their own, so the two stream reads
+  // never wait on each other.
+  const traceBlockingRedis = createRedis({
+    url: env.REDIS_URL,
+    name: 'trace-worker-traces',
+    logger,
+  });
+  const partitions = new TracePartitions(pg);
+  const traces = new TraceConsumer({
+    redis,
+    blockingRedis: traceBlockingRedis,
+    runInTransaction: (fn) => withTransaction(pg, fn),
+    partitions,
+    logger,
+    stream: TRACE_STREAM,
+    consumer: env.WORKER_CONSUMER_NAME,
+    batchSize: env.TRACE_BATCH_SIZE,
+    blockMs: env.TRACE_BLOCK_MS,
+    claimIdleMs: env.TRACE_CLAIM_IDLE_MS,
+    retentionDays: env.TRACE_RETENTION_DAYS,
+  });
+  const traceMaintenance = new TraceMaintenance({
+    db: pg,
+    partitions,
+    logger,
+    traceRetentionDays: env.TRACE_RETENTION_DAYS,
+    rollupRetentionDays: env.ROLLUP_RETENTION_DAYS,
+  });
+
   return {
     pg,
     redis,
     ledger,
     reconciler,
+    traces,
+    traceMaintenance,
     async close() {
-      await Promise.allSettled([pg.end(), redis.quit(), blockingRedis.quit()]);
+      await Promise.allSettled([
+        pg.end(),
+        redis.quit(),
+        blockingRedis.quit(),
+        traceBlockingRedis.quit(),
+      ]);
     },
   };
 }

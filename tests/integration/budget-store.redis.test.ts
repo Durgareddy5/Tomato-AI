@@ -8,7 +8,12 @@ import {
   monthlyBudget,
 } from '../../apps/backend/gateway/src/billing/budget-store.contract';
 import { RedisBudgetStore } from '../../apps/backend/gateway/src/billing/budget-store';
-import { TEST_UUID_PREFIX, testUuid } from '../../apps/backend/gateway/src/test-support/test-ids';
+import {
+  TEST_FILE_TAG,
+  TEST_SCOPE,
+  testRequestId,
+  testUuid,
+} from '../../apps/backend/gateway/src/test-support/test-ids';
 import { hasInfra, integrationEnv } from './infra';
 
 const periods = budgetPeriods(CONTRACT_T0);
@@ -30,7 +35,12 @@ describe.skipIf(!hasInfra)('Redis budget store (real Redis, Lua)', () => {
 
   afterAll(async () => {
     await redis.del(stream);
-    const patterns = [`budget:${TEST_UUID_PREFIX}-*`, `rl:${TEST_UUID_PREFIX}-*`, 'settle:test-*'];
+    // Only this file's keys: other suites share Redis and may still be running.
+    const patterns = [
+      `budget:${TEST_SCOPE}-*`,
+      `rl:${TEST_SCOPE}-*`,
+      `settle:test-${TEST_FILE_TAG}-*`,
+    ];
     for (const pattern of patterns) {
       const keys: string[] = [];
       for await (const batch of redis.scanStream({ match: pattern, count: 500 })) {
@@ -50,7 +60,7 @@ describe.skipIf(!hasInfra)('Redis budget store (real Redis, Lua)', () => {
   const store = new RedisBudgetStore(redis, () => CONTRACT_T0, stream);
   const teamId = testUuid;
   const keyId = testUuid();
-  const rid = () => `test-${randomUUID()}`;
+  const rid = testRequestId;
 
   it('the RPM window is one sorted set per key that expires with the window', async () => {
     const keyId = testUuid();

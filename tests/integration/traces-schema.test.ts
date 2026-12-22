@@ -70,7 +70,7 @@ describe.skipIf(!hasInfra)('traces schema (migration 006)', () => {
       await trace(c, 'test-midnight', '2030-06-16T00:00:00Z');
       const { rows } = await c.query<{ request_id: string; part: string }>(
         `SELECT request_id, tableoid::regclass::text AS part FROM obs.traces
-          WHERE request_id LIKE 'test-%' ORDER BY request_id`,
+          WHERE request_id IN ('test-last-ms', 'test-midnight') ORDER BY request_id`,
       );
       expect(rows).toEqual([
         { request_id: 'test-last-ms', part: 'obs.traces_20300615' },
@@ -98,7 +98,9 @@ describe.skipIf(!hasInfra)('traces schema (migration 006)', () => {
       expect((await trace(c, 'test-a', at)).rowCount).toBe(0); // redelivery
       expect((await trace(c, 'test-b', at, { spanId: 'b7ad6b7169203331' })).rowCount).toBe(1);
       const { rows } = await c.query(
-        `SELECT count(*)::int AS n FROM obs.traces WHERE trace_id = $1 AND request_id LIKE 'test-%'`,
+        // Only this test's ids: other suites commit test rows that may share the trace id.
+        `SELECT count(*)::int AS n FROM obs.traces
+          WHERE trace_id = $1 AND request_id IN ('test-a', 'test-b')`,
         [TRACE_ID],
       );
       expect(rows[0]).toEqual({ n: 2 });

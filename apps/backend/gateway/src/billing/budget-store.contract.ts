@@ -1,7 +1,6 @@
 import { budgetPeriods, parseUsageEvent, type UsageCharge, type UsageEvent } from '@tomato/core';
-import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { testUuid } from '../test-support/test-ids';
+import { testRequestId, testUuid } from '../test-support/test-ids';
 import { headroomOf, NO_BUDGETS, type TeamBudgets } from './budget-limits';
 import type { AdmitResult, BudgetStore } from './budget-store';
 
@@ -38,7 +37,7 @@ export function budgetStoreContract(
       const { store, rawEvents } = makeStore(clock);
       // Test UUIDs and "test-" request ids: the Redis suite deletes keys by those prefixes.
       const team = { teamId: testUuid(), keyId: testUuid() };
-      const rid = () => `test-${randomUUID()}`;
+      const rid = testRequestId;
       /** This team's events; each must be valid by the schema the ledger writer uses. */
       const events = async (): Promise<UsageEvent[]> =>
         (await rawEvents())

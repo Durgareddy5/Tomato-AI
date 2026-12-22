@@ -101,6 +101,24 @@ describe('trace events', () => {
     expect(parse({ ...success, usage: { ...usage, costInr: '-1' } })).toBeUndefined();
   });
 
+  it('accepts only what the database stores without rounding or overflow (migration 006)', () => {
+    const usage = success.usage!;
+    // cost_inr numeric(28,16): 16 decimals and 12 whole digits fit, more would be rounded.
+    expect(parse({ ...success, usage: { ...usage, costInr: '1.0000000000000001' } })).toBeDefined();
+    expect(parse({ ...success, usage: { ...usage, costInr: '999999999999' } })).toBeDefined();
+    expect(
+      parse({ ...success, usage: { ...usage, costInr: '0.00000000000000001' } }),
+    ).toBeUndefined();
+    expect(parse({ ...success, usage: { ...usage, costInr: '1000000000000' } })).toBeUndefined();
+    // integer columns.
+    expect(parse({ ...success, usage: { ...usage, promptTokens: 2 ** 31 } })).toBeUndefined();
+    expect(
+      parse({ ...success, attempts: [{ ...success.attempts[0]!, retryAfterMs: 2 ** 31 }] }),
+    ).toBeUndefined();
+    // max_tokens > 0.
+    expect(parse({ ...success, maxTokens: 0 })).toBeUndefined();
+  });
+
   it('bounded sizes: a runaway attempt list is rejected', () => {
     const attempt = success.attempts[0]!;
     expect(

@@ -26,6 +26,7 @@ import { FailoverExecutor } from '../resilience/failover';
 import { RetryBudget } from '../resilience/retry-budget';
 import { PolicyStore } from '../routing/policy-store';
 import type { RoutingPolicy } from '../routing/routing-policy.model';
+import { CollectingTraceSink } from '../tracing/trace-publisher';
 
 export const PEPPER = 'test-pepper-test-pepper-test-pepper';
 /** The default team of test keys (a UUID, like real team ids). */
@@ -171,8 +172,10 @@ export async function startTestGateway(
     /** Set to make the fallback fail too (Postgres down as well). */
     failWith: undefined as Error | undefined,
   };
+  const traces = new CollectingTraceSink();
   const app = createApp({
     logger,
+    traces,
     authService: new AuthService(keys, { pepper: PEPPER }),
     chatService: routing.chatService,
     budgetStore: budgetSwitch,
@@ -205,6 +208,16 @@ export async function startTestGateway(
      * Waits for the finalizer line of a request. It runs after the response,
      * and after the budget settle (whose first estimate loads the tokenizer).
      */
+    traces: traces.events,
+    /** Waits for a request's trace: it is published after the response and the settle. */
+    async traceOf(requestId: string) {
+      for (let i = 0; i < 200; i++) {
+        const event = traces.events.find((e) => e.requestId === requestId);
+        if (event) return event;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      throw new Error(`no trace for ${requestId}`);
+    },
     async finalLog(requestId: string) {
       for (let i = 0; i < 200; i++) {
         const line = logs.find((l) => l.requestId === requestId && l.msg === 'request completed');

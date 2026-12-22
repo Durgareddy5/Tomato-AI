@@ -20,6 +20,7 @@ const app = createApp({
   gatewayReplicas: env.GATEWAY_REPLICAS,
   ledgerFallback: container.ledgerFallback,
   routingHeaders: container.routingHeaders,
+  traces: container.traces,
   registry: container.registry,
   readinessChecks: container.readinessChecks,
   isShuttingDown: () => shuttingDown,

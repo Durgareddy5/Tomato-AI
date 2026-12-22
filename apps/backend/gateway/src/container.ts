@@ -26,6 +26,7 @@ import { RetryBudget } from './resilience/retry-budget';
 import { LatencyStats } from './routing/latency-stats';
 import { PolicyStore } from './routing/policy-store';
 import { loadRoutingPolicies } from './routing/routing-policy.repository';
+import { RedisTracePublisher } from './tracing/trace-publisher';
 
 /** Wires real dependencies from env. The one place that knows concrete classes. */
 export function createContainer(env: GatewayEnv, logger: Logger) {
@@ -97,6 +98,8 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
   };
 
   const configSubscriber = new ConfigSubscriber(env.REDIS_URL, authService, policies, logger);
+  // One trace per chat request, published after the response (§10.3).
+  const traces = new RedisTracePublisher(redis, { logger });
 
   return {
     pg,
@@ -108,6 +111,7 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
     budgetStore,
     ledgerFallback,
     routingHeaders,
+    traces,
     /** Loads what must be in memory before the first request. */
     async start() {
       await policies.init();
@@ -128,6 +132,7 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
       latency.stop();
       await configSubscriber.close();
       await registry.close();
+      await traces.close(); // sends any buffered traces while Redis is still open
       await Promise.allSettled([pg.end(), redis.quit()]);
     },
   };

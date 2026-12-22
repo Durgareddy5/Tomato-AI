@@ -43,10 +43,16 @@ const hex = (length: number) =>
 export const traceIdSchema = hex(32).refine((v) => !/^0+$/.test(v), 'all-zero trace id');
 export const spanIdSchema = hex(16).refine((v) => !/^0+$/.test(v), 'all-zero span id');
 
-const count = z.number().int().nonnegative();
+// The bounds below are the database's (migration 006): an event this schema
+// accepts must also insert, or the worker would dead-letter a good trace.
+/** Postgres `integer`. */
+const count = z.number().int().nonnegative().max(2_147_483_647);
 /** z.number() rejects Infinity and NaN (zod v4). */
 const ms = z.number().nonnegative();
-const decimal = z.string().regex(/^\d+(\.\d+)?$/, 'a non-negative decimal as a string');
+/** Fits numeric(28,16) exactly: at most 12 digits before the point and 16 after, so no rounding. */
+const decimal = z
+  .string()
+  .regex(/^\d{1,12}(\.\d{1,16})?$/, 'a non-negative decimal (numeric(28,16)) as a string');
 const name = z.string().min(1).max(200);
 
 export const traceAttemptSchema = z.object({
@@ -103,7 +109,7 @@ export const traceEventSchema = z.object({
   chaos: z.array(z.string().min(1).max(64)).max(16).optional(),
 
   // Output.
-  maxTokens: count.optional(),
+  maxTokens: count.min(1).optional(),
   maxTokensSource: z.enum(['client', 'default', 'lowered']).optional(),
   finishReason: z.string().min(1).max(64).optional(),
   truncated: z.string().min(1).max(64).optional(),
