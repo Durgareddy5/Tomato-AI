@@ -18,6 +18,8 @@ import { Guardrails, previewOf } from '../../guardrails/guardrails';
 import type { SchemaCheck } from '../../guardrails/json-schema/json-output';
 import { restoreCompletion } from '../../guardrails/pii/pii-guard';
 import { StreamRestorer } from '../../guardrails/pii/stream-restorer';
+import { applyPrompt, promptRefOf } from '../../prompts/prompt-render';
+import type { PromptStore } from '../../prompts/prompt-store';
 import { formatAttempts } from '../../resilience/failover';
 import { SseWriter } from '../../streaming/sse-writer';
 import { cacheHeaders, cachedChunks, cachedCompletion } from './cached-answer';
@@ -43,6 +45,8 @@ export class ChatController {
     private readonly routingOptions: RoutingHeaderOptions,
     private readonly guardrails: Guardrails,
     private readonly cacheDeps: ChatCacheDeps = {},
+    /** The prompt registry's labels (§11.1); none = requests with `prompt` get 404. */
+    private readonly prompts?: PromptStore,
   ) {}
 
   create = async (req: Request, res: Response): Promise<void> => {
@@ -51,11 +55,31 @@ export class ChatController {
     if (!auth) throw new Error('requireApiKey must run before ChatController');
 
     let t = performance.now();
-    const body = validateChatRequest(req.body);
+    let body = validateChatRequest(req.body);
+    const promptRef = promptRefOf(req.body);
     const routing = parseRoutingHeaders(req, this.routingOptions);
     // The end user (user-scope cache entries, §9.1): checked with the other headers.
     const endUser = endUserOf(body, req);
     ctx.timings.validate = performance.now() - t;
+
+    // Stage 5b (§5, §11.1): a registry prompt becomes the system message,
+    // before the guardrails, so they see (and protect) the rendered text too.
+    let promptVersion: string | undefined;
+    if (promptRef) {
+      t = performance.now();
+      if (!this.prompts) {
+        throw Errors.notFound('This gateway serves no registry prompts.', 'prompt_not_found');
+      }
+      const applied = applyPrompt(body, promptRef, this.prompts, auth.teamId);
+      body = applied.request;
+      promptVersion = applied.prompt.versionId;
+      ctx.outcome.prompt = {
+        name: applied.prompt.name,
+        label: applied.prompt.label,
+        version: applied.prompt.version,
+      };
+      ctx.timings.prompt = performance.now() - t;
+    }
 
     // One embedding per request at most, shared by the topic check and the cache.
     const embedding = this.cacheDeps.embeddings?.forRequest(
@@ -103,6 +127,7 @@ export class ChatController {
           clientOptOut: clientCache.noCache || clientCache.noStore,
           piiFound: pii !== undefined && Object.values(pii.found).some((n) => (n ?? 0) > 0),
           embedding,
+          promptVersion,
         },
         ctx.timings,
       );

@@ -4,6 +4,7 @@ import {
   startSpan,
   type TraceCache,
   type TraceContext,
+  type TracePrompt,
 } from '@tomato/core';
 import type { Logger } from '@tomato/observability';
 import type { Usage } from '@tomato/providers';
@@ -68,6 +69,8 @@ export interface RequestOutcome {
   guardrails?: GuardrailOutcome;
   /** What the semantic cache did: hit / miss / bypass, and the write after a miss (§9.7). */
   cache?: TraceCache;
+  /** The registry prompt this request rendered: name, label, version (§11.1). */
+  prompt?: TracePrompt;
 }
 
 export interface RequestContext {

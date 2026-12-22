@@ -26,6 +26,7 @@ const app = createApp({
   previewSampler: container.previewSampler,
   cache: container.cache,
   embeddings: container.embeddings,
+  prompts: container.prompts,
   registry: container.registry,
   readinessChecks: container.readinessChecks,
   isShuttingDown: () => shuttingDown,

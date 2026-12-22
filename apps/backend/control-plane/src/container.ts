@@ -6,6 +6,8 @@ import type { ControlPlaneEnv } from './config/env';
 import { AnalyticsRepository } from './modules/analytics/analytics.repository';
 import { PipelineHealth } from './modules/analytics/pipeline-health';
 import { ApiKeysService } from './modules/api-keys/api-keys.service';
+import { EvalsService } from './modules/evals/evals.service';
+import { PromptsService } from './modules/prompts/prompts.service';
 import { TeamsService } from './modules/teams/teams.service';
 import { TracesRepository } from './modules/traces/traces.repository';
 
@@ -27,6 +29,8 @@ export function createContainer(env: ControlPlaneEnv, logger: Logger) {
     teams,
     analytics: new AnalyticsRepository(pg),
     traces: new TracesRepository(pg),
+    prompts: new PromptsService(pg, publisher),
+    evals: new EvalsService(pg),
     pipeline: new PipelineHealth({ redis, db: pg }),
     providers: configuredRealProviders({
       groqApiKey: env.GROQ_API_KEY,

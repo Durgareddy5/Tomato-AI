@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { PII_MODES, PII_TYPES } from '../guardrails/guardrail-policy';
+import { PROMPT_LABEL_PATTERN, PROMPT_NAME_PATTERN } from '../prompts/prompt-template';
 
 /**
  * Gateway -> trace worker, over the Redis stream `traces` (§10.3, §13.7).
@@ -16,8 +17,8 @@ import { PII_MODES, PII_TYPES } from '../guardrails/guardrail-policy';
  *
  * Prompt and response text appear only as short previews, taken from what
  * went upstream (PII tokenized or masked), sampled, and only for teams
- * with store_prompts (§10.1, §10.5). Later phases add optional fields
- * (prompt); `v` changes only for a breaking change.
+ * with store_prompts (§10.1, §10.5). New fields are optional (`prompt`
+ * came with the registry, §11.1); `v` changes only for a breaking change.
  */
 export const TRACE_STREAM = 'traces';
 export const TRACE_EVENT_FIELD = 'e';
@@ -168,6 +169,13 @@ export const traceAttemptSchema = z.object({
   retry: z.boolean(),
 });
 
+/** The registry prompt a request rendered (§11.1): which label resolved to which version. */
+export const tracePromptSchema = z.object({
+  name: z.string().regex(PROMPT_NAME_PATTERN),
+  label: z.string().regex(PROMPT_LABEL_PATTERN),
+  version: z.number().int().min(1),
+});
+
 export const traceEventSchema = z.object({
   v: z.literal(TRACE_EVENT_VERSION),
   kind: z.enum(TRACE_KINDS).optional(),
@@ -188,6 +196,7 @@ export const traceEventSchema = z.object({
   /** Only the key's public prefix, never the key. */
   keyPrefix: z.string().min(1).max(32).optional(),
   route: z.string().min(1).max(128).optional(),
+  prompt: tracePromptSchema.optional(),
 
   // Outcome.
   status: z.enum(TRACE_STATUSES),
@@ -273,6 +282,7 @@ export type TraceEvent = z.infer<typeof traceEventSchema>;
 export type TraceAttempt = z.infer<typeof traceAttemptSchema>;
 export type TraceGuardrails = z.infer<typeof traceGuardrailsSchema>;
 export type TraceCache = z.infer<typeof traceCacheSchema>;
+export type TracePrompt = z.infer<typeof tracePromptSchema>;
 export type CacheDecision = (typeof CACHE_DECISIONS)[number];
 export type CacheSemanticOutcome = (typeof CACHE_SEMANTIC_OUTCOMES)[number];
 export type SchemaResult = (typeof SCHEMA_RESULTS)[number];

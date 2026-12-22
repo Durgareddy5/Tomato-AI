@@ -22,6 +22,7 @@ import { healthRoutes, type ReadinessCheck } from './modules/health/health.route
 import { modelsRoutes } from './modules/models/models.routes';
 import { PiiController } from './modules/pii/pii.controller';
 import { piiRoutes } from './modules/pii/pii.routes';
+import type { PromptStore } from './prompts/prompt-store';
 import type { PreviewSampler } from './tracing/preview-sampler';
 import { buildTraceEvent } from './tracing/trace-builder';
 import type { TraceSink } from './tracing/trace-publisher';
@@ -53,6 +54,8 @@ export interface GatewayDeps {
   cache?: SemanticCache;
   /** Embeddings for the cache and the topic check; none = phrase-only topics, no semantic layer. */
   embeddings?: EmbeddingService;
+  /** The prompt registry's labels (§11.1); none = requests with `prompt` get 404. */
+  prompts?: PromptStore;
 }
 
 /**
@@ -111,10 +114,17 @@ export function createApp(deps: GatewayDeps): Express {
   v1.use(express.json({ limit: '1mb' }));
   v1.use(
     chatRoutes(
-      new ChatController(deps.chatService, deps.logger, deps.routingHeaders, deps.guardrails, {
-        ...(deps.cache && { cache: deps.cache }),
-        ...(deps.embeddings && { embeddings: deps.embeddings }),
-      }),
+      new ChatController(
+        deps.chatService,
+        deps.logger,
+        deps.routingHeaders,
+        deps.guardrails,
+        {
+          ...(deps.cache && { cache: deps.cache }),
+          ...(deps.embeddings && { embeddings: deps.embeddings }),
+        },
+        deps.prompts,
+      ),
       auth,
       admission({
         store: deps.budgetStore,

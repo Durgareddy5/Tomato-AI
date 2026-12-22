@@ -12,8 +12,14 @@ import { analyticsRoutes } from './modules/analytics/analytics.routes';
 import type { PipelineHealth } from './modules/analytics/pipeline-health';
 import type { ApiKeysService } from './modules/api-keys/api-keys.service';
 import { EvalHooksController } from './modules/eval-hooks/eval-hooks.controller';
+import { EvalsController } from './modules/evals/evals.controller';
+import { evalsRoutes } from './modules/evals/evals.routes';
+import type { EvalsService } from './modules/evals/evals.service';
 import { evalHooksRoutes } from './modules/eval-hooks/eval-hooks.routes';
 import { healthRoutes } from './modules/health/health.routes';
+import { PromptsController } from './modules/prompts/prompts.controller';
+import { promptsRoutes } from './modules/prompts/prompts.routes';
+import type { PromptsService } from './modules/prompts/prompts.service';
 import { TeamsController } from './modules/teams/teams.controller';
 import { teamsRoutes } from './modules/teams/teams.routes';
 import type { TeamsService } from './modules/teams/teams.service';
@@ -30,6 +36,9 @@ export interface ControlPlaneDeps {
   analytics: AnalyticsRepository;
   traces: TracesRepository;
   pipeline: PipelineHealth;
+  /** Prompt registry and evals (§11). Optional: tests of other modules leave them out. */
+  prompts?: PromptsService;
+  evals?: EvalsService;
   adminToken: string;
   evalHooks: { enabled: boolean; perMinute: number; providers: readonly ProviderName[] };
   readinessChecks: Record<string, () => Promise<unknown>>;
@@ -55,6 +64,8 @@ export function createApp(deps: ControlPlaneDeps): Express {
   app.use('/api', teamsRoutes(new TeamsController(deps.teams, deps.apiKeys), admin));
   app.use('/api', analyticsRoutes(new AnalyticsController(deps.analytics, deps.pipeline), admin));
   app.use('/api', tracesRoutes(new TracesController(deps.traces), admin));
+  if (deps.prompts) app.use('/api', promptsRoutes(new PromptsController(deps.prompts), admin));
+  if (deps.evals) app.use('/api', evalsRoutes(new EvalsController(deps.evals), admin));
 
   app.use(notFound);
   app.use(errorHandler(deps.logger));

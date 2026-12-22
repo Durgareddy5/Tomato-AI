@@ -36,6 +36,8 @@ export interface LookupInput {
   clientOptOut: boolean;
   piiFound: boolean;
   embedding: RequestEmbedding | undefined;
+  /** The registry prompt version the request rendered (§11.1): versions never share entries. */
+  promptVersion?: string | undefined;
 }
 
 /** What a miss needs to store the answer later. */
@@ -99,7 +101,7 @@ export class SemanticCache {
       userId: input.userId,
       teamVersion: input.teamVersion,
       policy: input.policy,
-      promptVersion: null,
+      promptVersion: input.promptVersion ?? null,
     });
     const cap = request.max_completion_tokens ?? request.max_tokens;
     const fitsCap = (a: StoredAnswer) => cap === undefined || a.completionTokens <= cap;

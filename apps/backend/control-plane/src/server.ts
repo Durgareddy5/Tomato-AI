@@ -18,6 +18,8 @@ const app = createApp({
   analytics: container.analytics,
   traces: container.traces,
   pipeline: container.pipeline,
+  prompts: container.prompts,
+  evals: container.evals,
   adminToken: env.ADMIN_TOKEN,
   evalHooks: {
     enabled: env.ENABLE_EVAL_HOOKS,

@@ -297,10 +297,12 @@ describe.skipIf(!hasInfra)('Phase 2: eval hooks, admin API, instant revocation',
     });
 
     it('is atomic: a failure leaves no half-created team', async () => {
-      const before = await pg.query('SELECT count(*)::int AS n FROM platform.teams');
+      // Only the hook's own teams: other suites create teams in parallel.
+      const count = `SELECT count(*)::int AS n FROM platform.teams WHERE name ~ '^eval-[0-9a-f]{12}$'`;
+      const before = await pg.query(count);
       // 101 topics exceeds the limit -> rejected before any write
       await createEvalTeam({ blocked_topics: Array.from({ length: 101 }, (_, i) => `t${i}`) });
-      const after = await pg.query('SELECT count(*)::int AS n FROM platform.teams');
+      const after = await pg.query(count);
       expect(after.rows[0].n).toBe(before.rows[0].n);
     });
   });

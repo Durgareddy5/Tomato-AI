@@ -97,6 +97,7 @@ export function buildTraceEvent(
     ...(auth && { teamId: auth.teamId, keyId: auth.keyId }),
     ...(keyPrefix && { keyPrefix }),
     ...(outcome.route && { route: outcome.route }),
+    ...(outcome.prompt && { prompt: outcome.prompt }),
 
     status: traceStatus(input),
     httpStatus: input.end.aborted && !input.headersSent ? CLIENT_CLOSED_STATUS : input.httpStatus,

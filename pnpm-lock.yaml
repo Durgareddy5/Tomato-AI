@@ -88,6 +88,21 @@ importers:
         specifier: ^8.23.1
         version: 8.23.1
 
+  apps/backend/eval-runner:
+    dependencies:
+      '@tomato/core':
+        specifier: workspace:*
+        version: link:../../../packages/core
+      '@tomato/db':
+        specifier: workspace:*
+        version: link:../../../packages/db
+      '@tomato/observability':
+        specifier: workspace:*
+        version: link:../../../packages/observability
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+
   apps/backend/gateway:
     dependencies:
       '@tomato/core':

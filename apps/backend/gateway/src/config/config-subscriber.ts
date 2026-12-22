@@ -2,6 +2,7 @@ import { CONFIG_CHANNEL, parseConfigEvent, type ConfigEvent } from '@tomato/core
 import { createRedis } from '@tomato/db';
 import type { Logger } from '@tomato/observability';
 import type { AuthService } from '../modules/auth/auth.service';
+import type { PromptStore } from '../prompts/prompt-store';
 import type { PolicyStore } from '../routing/policy-store';
 
 /**
@@ -15,7 +16,7 @@ import type { PolicyStore } from '../routing/policy-store';
  *   disconnected are lost. So after every *re*connect the auth cache is
  *   cleared and rebuilt from Postgres on demand. Combined with the 60 s TTL,
  *   a revoked key can never stay usable because a message was missed.
- *   Routing policies are reloaded for the same reason.
+ *   Routing policies and prompt labels are reloaded for the same reason.
  */
 export class ConfigSubscriber {
   private readonly redis;
@@ -26,13 +27,17 @@ export class ConfigSubscriber {
     private readonly auth: AuthService,
     private readonly policies: PolicyStore,
     private readonly logger: Logger,
+    private readonly prompts?: PromptStore,
   ) {
     this.redis = createRedis({ url: redisUrl, name: 'gateway-config-subscriber', logger });
     this.redis.on('ready', () => {
       if (this.connectedBefore) {
         this.auth.clear();
         this.reloadPolicies();
-        this.logger.warn('config subscriber reconnected; auth cache cleared, policies reloading');
+        this.reloadPrompts();
+        this.logger.warn(
+          'config subscriber reconnected; auth cache cleared, policies and prompts reloading',
+        );
       }
       this.connectedBefore = true;
     });
@@ -62,6 +67,9 @@ export class ConfigSubscriber {
       case 'policy.updated':
         this.reloadPolicies(); // policies are few: reload all rather than patch one
         break;
+      case 'prompt.updated':
+        this.reloadPrompts(); // labels are few too: one query reloads them all
+        break;
     }
     this.logger.info({ event: event.type }, 'config change applied');
   }
@@ -72,6 +80,15 @@ export class ConfigSubscriber {
       .reload()
       .catch((error: unknown) =>
         this.logger.error({ err: error }, 'routing policy reload failed; keeping previous'),
+      );
+  }
+
+  /** A failed reload keeps the previous labels (PromptStore swaps atomically). */
+  private reloadPrompts(): void {
+    this.prompts
+      ?.reload()
+      .catch((error: unknown) =>
+        this.logger.error({ err: error }, 'prompt reload failed; keeping previous'),
       );
   }
 

@@ -17,3 +17,7 @@ export * from './traces/latency-histogram';
 export * from './traces/trace-context';
 export * from './guardrails/guardrail-policy';
 export * from './cache/cache-policy';
+export * from './prompts/prompt-template';
+export * from './evals/eval-case';
+export * from './evals/scorers';
+export * from './evals/eval-stats';

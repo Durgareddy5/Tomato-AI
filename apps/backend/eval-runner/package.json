@@ -1,0 +1,18 @@
+{
+  "name": "@tomato/eval-runner",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Eval runner: claims queued eval runs, calls the gateway for every case x prompt version x model, scores the answers.",
+  "scripts": {
+    "dev": "tsx watch --env-file-if-exists=../../../.env src/runner.ts",
+    "start": "tsx --env-file-if-exists=../../../.env src/runner.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@tomato/core": "workspace:*",
+    "@tomato/db": "workspace:*",
+    "@tomato/observability": "workspace:*",
+    "zod": "^4.6.7"
+  }
+}

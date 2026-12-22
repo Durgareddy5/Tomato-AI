@@ -11,6 +11,8 @@ export const configEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('api_key.revoked'), keyHash: z.string().regex(/^[0-9a-f]{64}$/) }),
   z.object({ type: z.literal('team.updated'), teamId: z.string().uuid() }),
   z.object({ type: z.literal('policy.updated'), teamId: z.string().uuid().nullable() }),
+  /** A prompt version was added or a label moved (§11.1): gateways reload their prompts. */
+  z.object({ type: z.literal('prompt.updated'), teamId: z.string().uuid() }),
 ]);
 
 export type ConfigEvent = z.infer<typeof configEventSchema>;

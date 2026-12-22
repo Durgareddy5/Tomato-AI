@@ -127,8 +127,16 @@ describe('trace events', () => {
   });
 
   it('carries no prompt or response text: unknown fields are dropped', () => {
-    const parsed = parse({ ...success, prompt: 'my card is 4111…' });
+    const parsed = parse({ ...success, promptText: 'my card is 4111…' });
     expect(parsed).toEqual(success);
     expect(JSON.stringify(parsed)).not.toContain('4111');
+  });
+
+  it('`prompt` is registry metadata (name, label, version), never text', () => {
+    const prompt = { name: 'refund-assistant', label: 'production', version: 2 };
+    expect(parse({ ...success, prompt })?.prompt).toEqual(prompt);
+    expect(parse({ ...success, prompt: 'my card is 4111…' })).toBeUndefined();
+    expect(parse({ ...success, prompt: { ...prompt, version: 0 } })).toBeUndefined();
+    expect(parse({ ...success, prompt: { ...prompt, name: 'Has Spaces' } })).toBeUndefined();
   });
 });

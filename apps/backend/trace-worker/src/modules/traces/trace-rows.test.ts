@@ -138,6 +138,23 @@ describe('rows', () => {
     }
   });
 
+  it('prompt columns: the registry prompt a request rendered (§11.1)', () => {
+    const named = (e: ReturnType<typeof event>) =>
+      Object.fromEntries(TRACE_COLUMN_NAMES.map((c, i) => [c, traceRow(e)[i]]));
+    expect(
+      named(event({ prompt: { name: 'refund-assistant', label: 'production', version: 2 } })),
+    ).toMatchObject({
+      prompt_name: 'refund-assistant',
+      prompt_label: 'production',
+      prompt_version: 2,
+    });
+    expect(named(event())).toMatchObject({
+      prompt_name: null,
+      prompt_label: null,
+      prompt_version: null,
+    });
+  });
+
   it('a 401 has no team, usage or routing: NULLs, never undefined', () => {
     const row = traceRow(
       event({

@@ -130,6 +130,9 @@ const TRACE_COLUMNS: ReadonlyArray<readonly [string, (e: TraceEvent) => unknown]
   ['topic_similarity', (e) => e.guardrails?.topicSimilarity ?? null],
   ['embedding_tokens', (e) => e.embedding?.tokens ?? null],
   ['embedding_cost_inr', (e) => e.embedding?.costInr ?? null],
+  ['prompt_name', (e) => e.prompt?.name ?? null],
+  ['prompt_label', (e) => e.prompt?.label ?? null],
+  ['prompt_version', (e) => e.prompt?.version ?? null],
 ];
 
 const restoredTotal = (e: TraceEvent): number =>

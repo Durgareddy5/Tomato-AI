@@ -34,6 +34,8 @@ import { Guardrails } from './guardrails/guardrails';
 import { PiiGuard } from './guardrails/pii/pii-guard';
 import { PiiCipher } from './pii-vault/pii-cipher';
 import { PiiVault, RedisPiiVaultBackend } from './pii-vault/pii-vault';
+import { loadLabeledPrompts } from './prompts/prompt.repository';
+import { PromptStore } from './prompts/prompt-store';
 import { PreviewSampler } from './tracing/preview-sampler';
 import { RedisTracePublisher } from './tracing/trace-publisher';
 
@@ -70,6 +72,8 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
   // Redis is down each gateway falls back to its own in-memory breakers.
   const policies = new PolicyStore(() => loadRoutingPolicies(pg), logger);
   const pricing = new PricingStore(() => loadPriceVersions(pg), logger);
+  // Registry prompts (§11.1): every label in memory, reloaded on prompt.updated.
+  const prompts = new PromptStore(() => loadLabeledPrompts(pg), logger);
   const health = new ResilientHealthStore(
     new RedisHealthStore(redis),
     new InMemoryHealthStore(),
@@ -145,7 +149,13 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
     rate: env.TRACE_PREVIEW_SAMPLE_RATE,
   });
 
-  const configSubscriber = new ConfigSubscriber(env.REDIS_URL, authService, policies, logger);
+  const configSubscriber = new ConfigSubscriber(
+    env.REDIS_URL,
+    authService,
+    policies,
+    logger,
+    prompts,
+  );
   // One trace per chat request, published after the response (§10.3).
   const traces = new RedisTracePublisher(redis, { logger });
 
@@ -165,6 +175,7 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
     previewSampler,
     cache,
     embeddings,
+    prompts,
     /** Loads what must be in memory before the first request. */
     async start() {
       await policies.init();
@@ -173,6 +184,8 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
         [...registry.catalog.list(), ...(embedder ? [embedder.model] : [])],
         Date.now(),
       );
+      await prompts.init();
+      prompts.start();
       latency.start();
       // Subscribe before serving traffic, so no revocation can be missed in between.
       await configSubscriber.start();
@@ -187,6 +200,7 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
     },
     async close() {
       latency.stop();
+      prompts.stop();
       await configSubscriber.close();
       await registry.close();
       await traces.close(); // sends any buffered traces while Redis is still open

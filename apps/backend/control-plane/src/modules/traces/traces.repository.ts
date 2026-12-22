@@ -22,7 +22,7 @@ const SUMMARY_COLUMNS = `
   request_id, created_at, trace_id, span_id, parent_span_id, session_id, client_request_id,
   team_id, key_prefix, route, status, http_status, error_code, stream, requested_model,
   provider, model, fallback_used, attempt_count, prompt_tokens, completion_tokens,
-  cost_inr, latency_ms, ttft_ms, overhead_ms`;
+  cost_inr, latency_ms, ttft_ms, overhead_ms, prompt_name, prompt_label, prompt_version`;
 
 export type TraceSummary = Record<string, unknown> & { request_id: string; created_at: Date };
 

@@ -64,7 +64,7 @@ eval-runner ──► gateway (evals are traced and costed like real traffic)
 | OpenAI-compatible API | `modules/chat` (`/v1/chat/completions`), `modules/models` (`/v1/models`) | §5 |
 | Authentication | `pipeline/auth.stage.ts` | §5 |
 | Rate limiting, budgets | `limits/` (Redis Lua sliding window, budget counters) | §7 |
-| Prompt rendering | `pipeline/` (5b) | §11.1 |
+| Prompt rendering | `prompts/`: `prompt-store.ts` (every label in memory, live reload), `prompt-render.ts` (stage 5b) | §11.1 |
 | PII redaction (reversible) | `pipeline/guardrails-in.stage.ts`, `pii-vault/` | §8 |
 | Semantic cache, embeddings | `cache/` (Redis exact + pgvector semantic; the embedding service shared with the topic check) | §8.3, §9 |
 | Intelligent routing | `routing/` (strategies, eligibility) | §6.1–6.2 |
@@ -86,10 +86,10 @@ eval-runner ──► gateway (evals are traced and costed like real traffic)
 **4. Evaluation service**
 | Capability | Location | Doc |
 |---|---|---|
-| Dataset management (CRUD, JSON/CSV import, versioning) | control-plane `modules/evals` + admin-ui `modules/evals` | §11.2 |
-| Background eval runner | `apps/backend/eval-runner` | §11.2 |
-| Model comparison and prompt comparison | Run matrix: prompt versions × models × dataset | §11.2 |
-| Promotion | "Promote this version" → moves a prompt label | §11.1 |
+| Dataset management (create, JSON import, immutable versions; CSV import: §22) | control-plane `modules/evals` (+ admin-ui `modules/evals`, Phase 11) | §11.2 |
+| Background eval runner (SKIP LOCKED claim, heartbeat, takeover, resume) | `apps/backend/eval-runner` (`modules/runs/`) | §11.2 |
+| Model comparison and prompt comparison | Run matrix: prompt versions × models × dataset version; `GET …/evals/runs/:id` | §11.2 |
+| Promotion | Moves a prompt label, citing the eval run (`PUT …/prompts/:name/labels/:label`) | §11.1 |
 | Shadow traffic (G3) | `gateway` (async dispatcher) + comparison report | §11.3 |
 
 **5. Reference application**
@@ -137,9 +137,9 @@ tomato-ai/
 │   └── frontend/ admin-ui · refund-chat
 ├── packages/     core · db · providers · guardrails · observability
 ├── infra/        docker-compose.yml · Caddyfile · migrations/ · seeds/
-├── evaluation/   datasets/ · reports/
+├── evaluation/   prompts/ · datasets/ (seeded by `pnpm db:seed:evals`) · reports/
 ├── loadtest/     k6 scripts and results
-├── scripts/      smoke-providers.ts
+├── scripts/      smoke-providers.ts · create-eval-team.ts · seed-evals.ts
 └── docs/
 ```
 
@@ -174,7 +174,7 @@ A module gets a `dto` file only when it returns API output (e.g. gateway `auth` 
 | 3 | auth | `sha256(key)` → team + policy, read from in-memory config | 401 |
 | 4 | admission | **One** Redis Lua call: the key's sliding-window RPM, release of expired reservations, and the team's budget counters (§7.1–7.2). If Redis is down: per-process RPM, and **503** for teams with a budget (fail closed) | 429 `rate_limit_exceeded` + `Retry-After`; 503 `budget_unavailable` |
 | 5 | budget plan | In memory, after routing (stage 8): which candidates the team can afford, at which output cap. The reservation itself is made per attempt, in stage 9 (§7.2) | 429 `budget_exceeded` (no provider is called) |
-| 5b | prompt render | If the request names a prompt (`name@label` + variables), resolve it from in-memory config, validate the variables, render, apply the version's `config` (§11.1) | 400 `invalid_prompt_variables` / 404 `prompt_not_found` |
+| 5b | prompt render | Runs right after validation, before the guardrails (so they see the rendered text). If the request has `"prompt": {name, label?, variables?}`: resolve the caller's team's label from memory (no query), check the values against the version's variables, render into the first (system) message, fill unset fields from the version's `config`, and validate the result again as a whole request (§11.1) | 404 `prompt_not_found`; 400 `invalid_prompt_variables` (`param: prompt.variables.<name>`) / `prompt_conflict` |
 | 6 | guardrails IN | **Blocked topics** first (§8.3: phrases, then meaning, by embedding, for teams that have topics), then **PII tokenization** (§8.2): a blocked request never writes to the vault. The policy comes with the cached key record (stage 3) | 400 `content_policy_violation` |
 | 7 | semantic cache | Only on routes a cache rule opts in, for requests with no personalization signals: exact key (Redis), then the question's embedding (shared with stage 6) and an exact cosine search in Postgres (pgvector), with guards (§9). Every failure is a miss, never an error | n/a (hit → answered from the cache: no router, no provider, no reservation) |
 | 8 | router | Pure function (§6.1–6.2): an explicit catalog model goes first, `auto` or an unknown model resolves by policy; drops ineligible, breaker-OPEN and 429-cooling-down models; ranks by strategy | 400 `no_capable_model` when no model supports the request |
@@ -567,7 +567,7 @@ Bounds (same in the validator and the table CHECKs): threshold 0.90–1, TTL 60 
 A client can always opt out: `Cache-Control: no-cache` skips the lookup, `no-store` also skips the write (both are bypasses).
 
 ### 9.2 Key and isolation
-- **Fingerprint:** `sha256` of a canonical JSON (keys sorted) of: team · scope · `sha256(team, user)` for `user` scope · the requested model · the routing policy that applies (its id, version, and its model list) · the team policy version · the prompt version (Phase 9) · every message except the last (system prompt included) · `top_p`, `stop`, penalties, `response_format`, `reasoning_effort`. Not temperature (≤ 0.3 here), seed, the output cap or `stream`: a finished answer is the same answer.
+- **Fingerprint:** `sha256` of a canonical JSON (keys sorted) of: team · scope · `sha256(team, user)` for `user` scope · the requested model · the routing policy that applies (its id, version, and its model list) · the team policy version · the registry prompt version id, when the request rendered one (§11.1: two versions never share an entry, even with identical text) · every message except the last (system prompt included) · `top_p`, `stop`, penalties, `response_format`, `reasoning_effort`. Not temperature (≤ 0.3 here), seed, the output cap or `stream`: a finished answer is the same answer.
 - **Exact key:** `sha256(fingerprint · 0x00 · normalized last user message)` (NFKC, lower case, single spaces, no trailing punctuation). Exact layer: Redis `cache:x:<exact key>` → the answer, with the entry's TTL.
 - **Semantic layer:** `platform.semantic_cache`, filtered by `team_id` **and** `fingerprint` and not expired, the 5 nearest by cosine, then the guards (§9.4). The end-user id is never stored, only its hash inside the fingerprint.
 - Different context means a different fingerprint, so a lookup can't match. Team A can never match team B: the team is in the fingerprint and filtered as well.
@@ -675,7 +675,7 @@ A `POST /v1/pii/restore` call sends an event of kind `pii_restore`: it carries o
   "provider": 1240.5, "provider_ttft": 410.2, "failover": 1241.0,
   "guardrails_out": 0.8, "overhead": 516.9 }
 ```
-`embed` is the embedding call (inside `guardrails_in` when the topic check made it, inside `cache` otherwise); overhead without it is `overhead − embed` (§5.2).
+`embed` is the embedding call (inside `guardrails_in` when the topic check made it, inside `cache` otherwise); overhead without it is `overhead − embed` (§5.2). A request that renders a registry prompt also has `prompt` (stage 5b, in memory: well under a millisecond).
 
 ### 10.2 Tracing across the whole flow (agent sessions)
 - The gateway accepts and returns the W3C **`traceparent`** header: it continues the caller's trace (same `trace_id`, the caller's span as `parent_span_id`, a new span for the request) or starts one, and returns `traceparent` naming its own span, so the caller can link to it. An invalid header starts a new trace. **`X-Tomato-Session-Id`** (optional) groups the calls of one agent conversation. The refund agent opens one trace per customer message; each gateway call and each **tool call** is a child span (tool spans are written by the agent to the same pipeline).
@@ -764,51 +764,70 @@ Admin token on every route (per route, so unknown `/api/*` paths stay 404). JSON
 
 ### 11.1 Prompt registry ("GitHub for prompts")
 
+Built in Phase 9: control-plane `modules/prompts`, gateway `prompts/`, `@tomato/core` `prompts/prompt-template.ts` (one template module for the control plane, the gateway and the eval runner).
+
 | Concern | Design |
 |---|---|
-| Ownership at scale | Prompts belong to a team, named `team/prompt-name` (unique within the team). Teams edit and promote only their own prompts; admins see all. Search and filtering in the admin UI |
-| Immutable versions | A version is never edited; a change creates a new one. Each has a commit message, author and timestamp. A diff view compares any two versions |
-| Labels | Labels work like git tags (`production → v2`, `staging → v3`). **Promotion = moving a label.** Optional traffic split on a label (`production: v2 90% / v3 10%`) for canary and A/B |
-| History | `prompt_promotions`: who moved which label, from which version to which, when, the reason, and **the eval run it was based on**. Rollback = moving the label back (instant) |
-| Variables | Each version declares its variables (name, type, required). A missing or invalid variable → `400`. Templates are **logic-free** (`{{var}}` only), so they can never run code. PII redaction runs **after** rendering |
-| Recommended settings | Optional `config` per version: temperature, `max_tokens`, `response_format` / JSON schema, tools. The model is **not** fixed in the version (evals compare across models) |
-| Optional promotion gate | A team can require an eval run with accuracy ≥ the current production version before promoting; an override needs a written reason |
+| Ownership | A prompt belongs to a team; its name (`refund-assistant`: lower-case letters, digits, `.`, `_`, `-`) is unique **within** the team. A request can only render its own team's prompts: the team id is part of every lookup |
+| Immutable versions | A version is never edited (a database trigger rejects `UPDATE`/`DELETE`); a change is a new version, numbered after the last, with a commit message, author and timestamp. Creating a version changes no traffic: nothing serves it until a label points at it |
+| Template checks (at creation) | Every `{{placeholder}}` must be a declared variable, every declared variable must be used, and no stray `{{` may remain, so a typo is caught when the version is created, not when a customer's request renders it (`400 invalid_template`). A lone `}}` is allowed: templates often show nested JSON |
+| Labels | Like git tags (`production → v2`, `staging → v3`). **Promotion = moving a label** (`PUT /api/teams/:id/prompts/:name/labels/:label {version, reason, eval_run_id?}`), in one transaction with its audit entry and history row; moving a label to where it already points records nothing (`changed: false`). A composite foreign key proves a label's version belongs to its own prompt |
+| History | `prompt_promotions` (append-only): who moved which label, from which version to which, when, why, and **the eval run it was based on**. That run must belong to this prompt, include the version and have succeeded (`400 invalid_eval_run`). Rollback = moving the label back |
+| Variables | Each version declares its variables (name, type `string` · `number` · `integer` · `boolean`, required, description). Unknown, missing or mistyped values → `400 invalid_prompt_variables` naming the first (`param: prompt.variables.order_id`) and listing all. Templates are **logic-free** (`{{var}}` only) and rendered in **one pass**: a value containing `{{x}}` stays literal text, so a customer's input can never pull another variable into the prompt. The guardrails (PII, blocked topics) run **after** rendering |
+| Recommended settings | Optional `config` per version: `temperature`, `top_p`, `max_tokens`, `response_format`, `tools`, `tool_choice`. Never the model (evals compare one version across models). It fills only the fields the request left unset: an explicit field in the request always wins |
 
-**Using prompts without a deploy:**
-- **Gateway-side rendering (main path):** a request includes `"prompt": {"name", "label", "variables"}`. The gateway resolves the label, renders the template, applies the version's `config`, and inserts the system message. The refund agent uses `refund-assistant@production`, so a promotion changes its behaviour with **zero code changes**.
-- **Render API:** `GET /api/prompts/:name/render?label=production` for teams that fetch the text themselves.
-- **Propagation:** moving a label happens in a transaction and then `PUBLISH config:changed`; gateways reload within milliseconds. If the control plane is down, gateways keep the **last known good** version.
-- **Traceability:** each trace records the prompt name, label and version. Promotions appear as markers on the dashboard charts.
+**Using prompts without a deploy (gateway-side rendering):**
+- A request sends `"prompt": {"name": "refund-assistant", "label": "production", "variables": {...}}` (`label` defaults to `production`; `"prompt": null` = not set). The gateway renders the version into the first message (system), the client's messages follow unchanged, then the merged request is **validated again as a whole**, so a prompt can never produce a request the gateway would refuse (`400 prompt_conflict`, e.g. a config `tool_choice` naming a tool the client's own `tools` lack). The refund agent (Phase 10) uses `refund-assistant@production`, so a promotion changes its behaviour with **zero code changes**.
+- **In memory, no query per request:** every gateway holds all labels (`PromptStore`, one query loads them all). A label move publishes `prompt.updated` after commit; gateways reload at once. A reload asked for while one is running runs again when it ends (sharing the running read could miss a change committed after it began). A failed reload keeps the **last known good** set, and a 60 s refresh plus a reload on every Redis reconnect cover a lost pub/sub message.
+- **Traceability:** each trace records `prompt_name`, `prompt_label`, `prompt_version` (§10.1).
+- **Cache:** the version id is part of the cache fingerprint (§9.2): two versions never share an entry, even when their rendered text is identical.
 
 ### 11.2 Evaluations
 
-**Dataset management:**
-- API and admin UI to create, edit and archive datasets and their cases. **Import from JSON or CSV.**
-- **Every edit creates a new dataset version**, so past eval results always point to the exact cases they were run on.
-- Each case has: `input` (messages and/or prompt variables), `expected` (e.g. decision status, expected tool calls, JSON fields), and a `scorer` (`exact_decision` · `expected_tools` · `json_field` · `llm_judge`).
-- Seed datasets: `refund-scenarios` (the §12.6 scenarios plus variations) and `refund-faq`.
+Built in Phase 9: control-plane `modules/evals` (datasets, runs, the comparison), `apps/backend/eval-runner`, `@tomato/core` `evals/` (case schema, scorers, statistics).
 
-**Flow:** dataset (versioned) × prompt versions × models → the runner claims queued runs with `FOR UPDATE SKIP LOCKED` → calls **the gateway** for each case (concurrency 3) → scores → stores immutable results.
+**Datasets:**
+- `POST /api/teams/:id/datasets`, then `POST …/datasets/:name/versions {message, cases[1..500]}`: the **JSON import**. Every import is a new, **immutable** version (cases included), so a past result always points at the exact cases it was run on.
+- A case: `name` (unique in the version), `input` (`variables` for the prompt, and `messages`, ending with the user's), `scorer`, `expected`. Checked at import, so the runner only ever sees well-formed cases.
+- **Deterministic scorers only** (the same output always gets the same score, no model involved):
+
+| Scorer | `expected` | Correct when |
+|---|---|---|
+| `exact_decision` | `{decision, field = "decision"}` | The answer is a JSON object (plain, in a ```` ```json ```` fence, or between its first `{` and last `}`) whose `field` equals `decision` (case- and space-insensitive) |
+| `json_field` | `{fields: {path: value}}` | The answer is JSON and every listed path (`refund.amount`) has its value |
+| `expected_tools` | `{tools: [...], arguments?: {tool: {path: value}}}` | The answer calls exactly these tools, in order, with the listed argument values |
+
+- Seeds (`pnpm db:seed:evals`): the `refund-assistant` prompt (v1: the policy as four bullets; v2: the rules in an explicit order, boundaries spelled out, injection-resistant, JSON only; `production → v1`) and the `refund-decisions` dataset (20 cases: every rule, its boundaries, rule-order conflicts, two prompt injections, Hinglish, a multi-turn case, two order look-ups). The seed goes through the control plane's services (same validation, audit and events as the API) and is idempotent: a changed dataset file becomes a new version; a changed prompt version is reported, never overwritten.
+
+**Runs:** `POST /api/teams/:id/evals/runs {prompt, versions[1..4], models[1..4], dataset, dataset_version?}` queues a run of every case × version × model (every model an explicit catalog id; `dataset_version` defaults to the latest). Nothing is called here.
+
+**The runner** (`apps/backend/eval-runner`, any number of replicas):
+1. Claims the oldest queued run, or a running one whose heartbeat is older than `EVAL_STALE_MS` (its runner died): `UPDATE … WHERE id = (SELECT … FOR UPDATE SKIP LOCKED LIMIT 1)`, so runners never take the same run and never wait on each other.
+2. Skips cells already recorded: a taken-over run **resumes** where it stopped. Results are unique per (run, case, version, model) and written with `ON CONFLICT DO NOTHING`, so no cell is ever scored twice.
+3. Renders the **exact** version itself (not a label, which could move during the run) and calls **the gateway** with the eval team's key, `EVAL_CONCURRENCY` (3) at a time, interleaving models so one provider never takes the whole burst.
+4. A retryable 429 waits its `Retry-After` (capped at 60 s; `EVAL_MAX_RETRIES`), then counts as an error. A refused key or the eval team's used-up budget **stops the run** (`failed`, with the reason): waiting fixes neither. Any other error fails only that cell. Variables that do not fit the version: an error row, no call.
+5. Shutdown cancels in-flight calls (their cells are not recorded) and puts the run back in the queue for another runner.
 
 **Fairness rules (otherwise the comparison is quietly wrong):**
 
 | Rule | Why |
 |---|---|
-| **No fallback:** each call sends `X-Tomato-Fallback: off`, so it is served by the exact model or fails (one same-model retry on a 5xx is allowed); a provider failure counts as an error for that case | Otherwise "v1 + Groq" could be answered by Gemini |
-| **No cache** (`Cache-Control: no-cache`) | Cache hits would distort latency and cost |
-| Temperature 0, fixed dataset version | Repeatable results |
-| Separate eval team and budget; route `eval` | No impact on product budgets; can be filtered out of production dashboards |
-| Immutable results referencing exact prompt version, model and dataset version IDs | Auditable and re-runnable |
+| **No fallback:** `X-Tomato-Fallback: off`; the named model answers or the cell is an error | Otherwise "v1 on Groq" could be answered by Gemini |
+| **No cache:** `Cache-Control: no-cache, no-store` | A cached answer measures nothing, and eval answers must not fill a team's cache |
+| **Temperature 0** (the run's setting, stored on the run; the version's own temperature is not what is measured), fixed dataset version | Repeatable results; sampling noise would hide real differences |
+| Own team and budget (`platform-evals`, `pnpm eval:team`), route `eval`, one session per run (`X-Tomato-Session-Id: eval-<run>`) | No impact on product budgets; eval traffic is traced, limited and charged like any team's, and filterable on the dashboard |
+| Immutable results referencing the exact prompt version, model, case and dataset version, plus the gateway's request id | Auditable; the trace and the ledger rows join on the request id |
 
-**Scoring:**
-- **Accuracy is deterministic:** an exact match on the structured decision (e.g. `status: refunded | not_eligible | escalated`) plus the expected tool calls.
-- **LLM-as-judge** is optional, used only for free-text quality and reported as a separate score.
+**The comparison** (`GET /api/teams/:id/evals/runs/:runId`), one row per (version, model), in the order asked for:
+- `n` and `correct`; **accuracy = correct / n**, where an error counts as wrong (a configuration that fails a case has not passed it), with the **error rate** beside it so the two causes stay apart; a **95% Wilson interval** (sensible at 0/n and n/n, which small sets hit often).
+- `is_best` (highest accuracy; ties: lower error rate, then lower ₹) and **`within_noise`**: the row's interval overlaps the best one's, so the data cannot tell them apart. With 5 cases, 3/5 is still within noise of 5/5; with 25, 20/25 is too, and 15/25 is not.
+- Valid-JSON rate, latency avg / p95, tokens, and **₹ from the ledger** (joined on the request id: the money truth, §7.3), with ₹ per case and `cost_complete` (false while the asynchronous ledger is still behind the results).
+- `GET …/runs/:runId/results?version=&model=`: every case's answer, score and why (`detail`), error, HTTP status, latency, request id and ₹.
+- Promotion from a run: `PUT …/labels/production {version, reason, eval_run_id}` (§11.1).
 
-**Reported per configuration:** accuracy **with n and a confidence interval**, average and p95 latency, total ₹ and ₹ per case, error rate, valid-JSON rate, tokens. Differences within noise are flagged (e.g. "within noise at n = 25"). Each row has a **Promote this version** action.
+**Free-tier sizing:** 20 cases × 2 versions × 2 models = 80 calls at concurrency 3: a few minutes within the quotas (Groq's `gpt-oss-20b` allows ~10 RPM: the 429 handling paces the run).
 
-**Free-tier sizing:** about 20–30 cases per dataset; 2 versions × 2 models × 25 cases = 100 calls at concurrency 3, which finishes in minutes within the quotas.
-
-**Test suites with no LLM calls** (redaction, topic blocking, cache guard, schema repair) always run in CI.
+**Test suites with no LLM calls** (redaction, topic blocking, cache guard, schema repair, the eval pipeline itself against a policy-following mock model) always run in CI.
 
 ### 11.3 Shadow traffic
 - **Shadow traffic:** after the response is sent, a sample of requests is copied to a candidate model (with its own free-tier quota), under its own rate limit and dropped first when the system is under pressure. The report compares latency, cost, error rate and agreement (embedding similarity, or exact match for JSON).
@@ -954,10 +973,10 @@ provider_pricing · provider_health_events · audit_logs · pii_restore_audit
 | Table | Key columns | Notes |
 |---|---|---|
 | `provider_health_events` | `provider`, `model`, `event` (breaker transition · periodic snapshot), `from_state`, `to_state`, `error_rate`, `p95_ms`, `at` | Live state stays in Redis; this is the **history**, for the dashboard timeline and incident review |
-| `prompts` | `team_id`, `name`; unique (team, name) | |
-| `prompt_versions` | `prompt_id`, `version`, `template`, `variables jsonb`, `config jsonb`, `message`, `author`, `created_at`; unique (prompt, version) | **Immutable:** a trigger rejects `UPDATE`. Variable definitions stay as validated `jsonb` rather than a `prompt_variables` table: they belong to an immutable version and are never queried on their own (normalize only when data has its own lifecycle or is queried independently) |
-| `prompt_labels` | PK (prompt_id, label), `version_id`, `traffic jsonb` | Promotion = updating one row |
-| `prompt_promotions` | `prompt_id`, `label`, `from_version`, `to_version`, `eval_run_id`, `reason`, `actor`, `at` | Promotion history |
+| `prompts` | `id`, `team_id`, `name` (`^[a-z0-9][a-z0-9._-]{0,63}$`), `description` (≤ 500), `created_at`; unique (team, name) | Migration 011 |
+| `prompt_versions` | `id`, `prompt_id`, `version` (≥ 1), `template` (1–20,000), `variables jsonb` (array), `config jsonb` (object), `message` (1–500), `author`, `created_at`; unique (prompt, version) and (prompt, id) | **Immutable:** a trigger rejects `UPDATE` and `DELETE`. Variable definitions stay as validated `jsonb` rather than a `prompt_variables` table: they belong to an immutable version and are never queried on their own (normalize only when data has its own lifecycle or is queried independently). The second unique key exists for the composite foreign keys below |
+| `prompt_labels` | PK (prompt_id, label), `label` (`^[a-z][a-z0-9_-]{0,31}$`), `version_id`, `updated_at` (touch trigger) | Promotion = updating one row. FK (prompt_id, version_id) → `prompt_versions` (prompt_id, id): a label can only point at its own prompt's version |
+| `prompt_promotions` | `id`, `prompt_id`, `label`, `from_version_id` (NULL = first), `to_version_id`, `eval_run_id` (FK `eval_runs`), `reason` (1–500), `actor`, `at`; index (prompt_id, at DESC) | Promotion history, **append-only** (trigger). Composite FKs as above |
 | `audit_logs` | `actor` (user), `team_id`, `action`, `entity`, `before jsonb`, `after jsonb`, `at` | Every administrative change to members, keys, budgets, policies, prices and prompts |
 | `pii_restore_audit` | `request_id`, `team_id`, `scope`, `token_type` (PHONE · EMAIL · AADHAAR · PAN), `restored` (> 0), `at`; unique (request_id, token_type); index (team_id, at) | Never the value. Written by the trace worker (§8.2); append-only (a trigger rejects `UPDATE` and `DELETE`) |
 
@@ -968,26 +987,29 @@ provider_pricing · provider_health_events · audit_logs · pii_restore_audit
 ### 13.4 `platform`: evaluations, shadow, feedback
 ```
 eval_datasets ──< eval_dataset_versions ──< eval_cases
-                          │
-eval_runs ────────────────┘ ──< eval_results ──> obs.traces (trace_id)
+                          │                     │
+eval_runs ────────────────┘ ──< eval_results ───┘ ──> prompt_versions
+                                     └── request_id ──> obs.traces, usage_ledger
 ```
+
+Migration 011. Everything a result points at is immutable (the `forbid_mutation` trigger), so a result always means exactly what it meant when it was written.
 
 | Table | Key columns | Notes |
 |---|---|---|
-| `eval_datasets` | `team_id`, `name` | |
-| `eval_dataset_versions` | `dataset_id`, `version`, `created_at` | Every edit creates a new version; runs reference an exact version |
-| `eval_cases` | `dataset_version_id`, `input jsonb`, `expected jsonb`, `scorer` | |
-| `eval_runs` | `dataset_version_id`, `prompt_version_ids[]`, `models[]`, `settings jsonb`, `status`, `created_by`, `started_at`, `finished_at` | Claimed with `FOR UPDATE SKIP LOCKED` |
-| `eval_results` | `run_id`, `case_id`, `prompt_version_id`, `model`, `output jsonb`, `correct`, `score`, `latency_ms`, `cost_inr`, `tokens`, `error`, `trace_id` | Immutable; a **view** builds the comparison table |
-| `shadow_results` | `trace_id`, `candidate_model`, `output_preview`, `latency_ms`, `cost_inr`, `agreement` | §11.3 |
-| `feedback` | `trace_id`, `score`, `comment`, `created_at` | §19 |
+| `eval_datasets` | `id`, `team_id`, `name` (the prompt-name pattern), `description`; unique (team, name) | |
+| `eval_dataset_versions` | `id`, `dataset_id`, `version`, `message`, `case_count` (1–500), `created_by`, `created_at`; unique (dataset, version) | **Immutable.** Every import is a new version; runs reference an exact version |
+| `eval_cases` | `id`, `dataset_version_id`, `position` (≥ 1), `name` (1–200), `input jsonb`, `expected jsonb` (objects), `scorer` (`exact_decision` · `json_field` · `expected_tools`); unique (version, position) | **Immutable** |
+| `eval_runs` | `id`, `team_id`, `prompt_id`, `dataset_version_id`, `prompt_version_ids uuid[]` (1–4), `models text[]` (1–4), `settings jsonb`, `status` (queued · running · succeeded · failed), `error`, `created_by`, `created_at`, `started_at`, `heartbeat_at`, `finished_at` | The queue: partial index on `created_at` where queued or running; claimed with `FOR UPDATE SKIP LOCKED`; a stale `heartbeat_at` = abandoned. CHECK: finished ⇔ `finished_at` set |
+| `eval_results` | `id`, `run_id`, `case_id`, `prompt_version_id`, `model`, `request_id` (the gateway's), `http_status`, `output jsonb`, `correct`, `valid_json`, `detail`, `error`, `latency_ms`, `prompt_tokens`, `completion_tokens`, `created_at`; unique (run, case, version, model); index (request_id) | **Immutable**; one row per cell (an idempotent resume). CHECK: scored or an error, never both. No `cost_inr` column: ₹ comes from the ledger through `request_id`, so it can never disagree with the bill |
+| `shadow_results` | `trace_id`, `candidate_model`, `output_preview`, `latency_ms`, `cost_inr`, `agreement` | §11.3 (not built yet) |
+| `feedback` | `trace_id`, `score`, `comment`, `created_at` | §19 (not built yet) |
 
 ### 13.5 `obs`: traces and metrics
 Migration 006. Written only by the trace worker, from the `traces` stream.
 
 | Table | Design |
 |---|---|
-| `traces` | **One row per gateway request**, PK `(request_id, created_at)`; partitioned by UTC day on `created_at` (arrival time). Fields from §10.1: W3C ids (checked as lowercase hex), `client_request_id`, team, key prefix, status (the same list as `TRACE_STATUSES` in `@tomato/core`, kept in step by a test), routing, `attempt_count`, `skipped jsonb`, `chaos`, the output cap, tokens, `cost_inr numeric(28,16)` (the ledger's exact figure), latency / TTFT / provider / overhead ms, `timings jsonb`, and the guardrail fields (migration 009: `pii_mode`, `pii_types text[]`, `pii_vault`, `pii_applied`, `pii_restored`, `blocked_topic`, `schema_valid`, `repair_used`, `prompt_preview`, `response_preview`). Indexes: `(created_at)`, `(team_id, created_at)`, `(status, created_at)`, `(trace_id)` for waterfalls, `(session_id)` |
+| `traces` | **One row per gateway request**, PK `(request_id, created_at)`; partitioned by UTC day on `created_at` (arrival time). Fields from §10.1: W3C ids (checked as lowercase hex), `client_request_id`, team, key prefix, status (the same list as `TRACE_STATUSES` in `@tomato/core`, kept in step by a test), routing, `attempt_count`, `skipped jsonb`, `chaos`, the output cap, tokens, `cost_inr numeric(28,16)` (the ledger's exact figure), latency / TTFT / provider / overhead ms, `timings jsonb`, the guardrail fields (migration 009: `pii_mode`, `pii_types text[]`, `pii_vault`, `pii_applied`, `pii_restored`, `blocked_topic`, `schema_valid`, `repair_used`, `prompt_preview`, `response_preview`), and the registry prompt (migration 011: `prompt_name`, `prompt_label`, `prompt_version`). Indexes: `(created_at)`, `(team_id, created_at)`, `(status, created_at)`, `(trace_id)` for waterfalls, `(session_id)` |
 | `trace_attempts` | One row per provider attempt: `request_id`, `created_at` (the trace's, so the same partition), `attempt_no`, `team_id`, `provider`, `model`, `outcome` (ok · chaos · budget · error kind), `http_status`, `retry_after_ms`, `duration_ms`, `retry`; partitioned by day; index `(provider, model, created_at)`. A provider's **real** error rate must include failed attempts that a fallback rescued; those never show as the trace's provider |
 | `trace_spans` | The agent's own spans (Phase 10): `trace_id`, `span_id`, `parent_span_id`, `created_at` (start), `session_id`, `team_id`, `name`, `kind` (agent · tool), `status`, `duration_ms`, `attrs jsonb`; partitioned by day. The agent's LLM calls are **not** repeated here: each is a gateway request with its own `traces` row in the same trace. A waterfall is `traces` + `trace_spans` of one `trace_id` |
 | `metrics_rollup_1m` | PK `(minute, team_id, provider, model, route)`, all NOT NULL: `''` = none, and the nil UUID is the "team" of requests that failed authentication. Counters: requests, successes, 4xx (except 429), 429, 5xx, client aborts, fallbacks, streams, estimated usage, tokens, `cost_inr`, latency sum; histograms `latency_hist`, `ttft_hist`, `overhead_hist` (`integer[164]`, §10.4) |
@@ -1118,7 +1140,7 @@ The client-facing API keeps OpenAI response semantics, because the evaluators' t
 | Streaming | §5.1: chunk shape, `delta.role` first, tool-call deltas, a usage chunk only when requested, `data: [DONE]` |
 | Errors | `{"error": {"message", "type", "param", "code"}}` with the matching HTTP status: 400 `invalid_request_error`, 401 `authentication_error`, 403 `permission_error`, 404 `not_found_error`, 429 (`code`: `rate_limit_exceeded` / `budget_exceeded` for the team's own limits, `providers_rate_limited` for provider capacity): `rate_limit_exceeded` and `providers_rate_limited` carry `Retry-After`; `budget_exceeded` carries none (waiting seconds doesn't fix a used-up budget) and sends `x-should-retry: false`, which the official OpenAI SDKs obey, so they don't retry it automatically, 500 `api_error`, 502/503 provider errors, 503 `api_error` with `code: budget_unavailable` + `Retry-After` when a team's budget can't be checked (Redis down, §7.2) |
 | Request fields | Supported: `model`, `messages` (system / user / assistant / tool), `tools`, `tool_choice`, `stream`, `stream_options`, `temperature`, `top_p`, `max_tokens` / `max_completion_tokens`, `stop`, `response_format`, `reasoning_effort`, `user` (accepted, never forwarded upstream), `seed`, `presence_penalty`, `frequency_penalty`, `parallel_tool_calls`; text content parts; `developer` role (sent as `system`). **Fields that would change the answer and can't be honoured return a clear 400** with `param` set: `n` > 1, `logprobs`, `top_logprobs`, `logit_bias`, `audio`, non-text `modalities`, `prediction`, image/audio content parts, legacy `functions`/`function_call`. **Bookkeeping fields are accepted and ignored**: `store`, `metadata`, `service_tier`, `n: 1`. Unknown fields are ignored, so newer SDKs keep working |
-| Tomato extensions | Behaviour controls go in `X-Tomato-*` request headers, plus one optional `prompt` request field (§11.1). **No extra fields in response bodies**; metadata travels in `X-Tomato-*` response headers. Tracing uses the standard W3C `traceparent` header, in and out (§10.2), plus the optional `X-Tomato-Session-Id` |
+| Tomato extensions | Behaviour controls go in `X-Tomato-*` request headers, plus one optional `prompt` request field (§11.1): `{name, label = "production", variables = {}}`, never sent upstream; errors `404 prompt_not_found`, `400 invalid_prompt_variables` (`param: prompt.variables.<name>`), `400 prompt_conflict` (the version's config clashes with the request). **No extra fields in response bodies**; metadata travels in `X-Tomato-*` response headers. Tracing uses the standard W3C `traceparent` header, in and out (§10.2), plus the optional `X-Tomato-Session-Id` |
 | Cache hits | The same response shape (JSON or SSE), with a fresh `id` and `created`, `model` = the model that wrote the answer, `finish_reason: "stop"` and **`usage` all 0** (no tokens were spent, §9.5); only `X-Tomato-Cache: hit` (and `-Layer`, `-Similarity`) reveals it |
 | `GET /v1/models` | `{object: "list", data: [{id, object: "model", created, owned_by}]}`, including `auto` |
 | Verified by | Compatibility tests with the official `openai` SDK and LangChain `ChatOpenAI` (§21) |
@@ -1230,7 +1252,7 @@ Lets external AI agents interact with the platform through MCP tools.
 | Layer | Scope | Examples |
 |---|---|---|
 | Unit | Pure logic, no I/O | Circuit breaker state machine, retry budget, error classification, sliding-window limiter, **budget reserve/settle under concurrency**, PII detectors (Verhoeff, PAN, phone, Hindi), PII vault crypto and restore, cache guards (entity, negation, write-time check), SSE parser (random splits), prompt template rendering |
-| Integration | Real Postgres and Redis (Docker) | Hot path end to end with the mock provider; budget Lua scripts under concurrency; ledger writer (redelivery, out-of-order events, a crashed consumer's entries reclaimed, dead letters); reconciliation (raise only, never lower, the lock); trace pipeline (`XADD` → worker → table); promotion via pub/sub; eval run with fairness rules. Tests never commit ledger rows (rolled-back transactions) and use ids that production can't produce |
+| Integration | Real Postgres and Redis (Docker) | Hot path end to end with the mock provider; budget Lua scripts under concurrency; ledger writer (redelivery, out-of-order events, a crashed consumer's entries reclaimed, dead letters); reconciliation (raise only, never lower, the lock); trace pipeline (`XADD` → worker → table); promotion via pub/sub (the gateway follows each label move live); eval runs end to end against a policy-following mock model (scores, Wilson intervals, ₹ from the ledger, SKIP LOCKED, takeover and resume); the database's own rules for prompts and evals (immutability, label ownership, one result per cell). Tests never commit ledger rows (rolled-back transactions) and use ids that production can't produce |
 | Compatibility | Official clients | `openai` SDK and LangChain `ChatOpenAI`: non-stream, stream, tool calls, errors |
 | Contract | The evaluators' interface | `/api/eval/team`, `/api/eval/providers`, `X-Tomato-Chaos` for every provider × stream/non-stream × tools, `"model": "auto"`, 429 formats |
 | Agent | Refund scenarios | The §12.6 scenarios, including ownership and prompt injection |
@@ -1279,6 +1301,17 @@ Lets external AI agents interact with the platform through MCP tools.
   - Traces are observability, not money: under pressure they can be dropped (bounded stream and gateway buffer, capped dead letters). The rollups' ₹ is therefore a trend, not the bill; spend and invoices come from the ledger (§7.2).
   - A trace that arrives exactly while another worker, whose clock is a little ahead, drops its 30-day-old partition is dead-lettered instead of dropped. Harmless: it was at the edge of retention anyway.
   - Rollup minutes are by arrival time, so a long request counts in the minute it arrived, not the one it finished in.
+- **Prompt registry:**
+  - Not built yet: traffic split on a label (canary / A/B), the optional promotion gate (§11.1 design: an eval run at least as accurate as production), the render API for teams that fetch the text themselves, and a diff view (the API returns both versions; the diff belongs in the admin UI, Phase 11).
+  - The admin API uses the admin token for every team; per-team roles arrive with the admin UI (Phase 11).
+  - A version's `config` fills only fields the request left unset, so a client that always sends `temperature` never gets the version's. That is the rule on purpose (the caller wins), but it means a config change does not reach such clients.
+- **Evals:**
+  - Deterministic scorers only: `llm_judge` (free-text quality) and CSV import are future work. A small dataset cannot separate close configurations: that is what `within_noise` reports, not a defect of the run.
+  - Accuracy counts errors as wrong, so a provider outage during a run lowers that row's accuracy; the error rate beside it shows why, and the run can be repeated.
+  - A run's ₹ is read from the asynchronous ledger: right after a run it can lag by a few seconds (`cost_complete: false`).
+  - The runner renders the version the same way the gateway does (one shared template module), but it sends the rendered messages, so the trace of an eval call has no `prompt_*` fields; the run's results carry the version instead.
+  - Rate-limit pacing is per runner (`EVAL_CONCURRENCY` plus 429 backoff). Several runners on one free-tier key share the provider's quota and back off more often.
+  - Admin JSON bodies are limited to 256 kB (`express.json`), which bounds one dataset import to roughly 500 small cases.
 - **Analytics API:**
   - Admin token only, like the rest of the admin API; per-team roles arrive with the admin UI (Phase 11).
   - Built for this platform's scale: a `7d` metrics query sums up to 10,080 minute rows per group, and provider health reads the raw attempt rows. At much larger volume, hourly rollups or ClickHouse (§10.3) take over; the API shape stays.

@@ -40,6 +40,7 @@ import { ChatService } from '../modules/chat/chat.service';
 import { InMemoryHealthStore, type HealthStore } from '../resilience/breaker-store';
 import { FailoverExecutor } from '../resilience/failover';
 import { RetryBudget } from '../resilience/retry-budget';
+import { PromptStore, type LabeledPrompt } from '../prompts/prompt-store';
 import { PolicyStore } from '../routing/policy-store';
 import type { RoutingPolicy } from '../routing/routing-policy.model';
 import { CollectingTraceSink } from '../tracing/trace-publisher';
@@ -181,6 +182,8 @@ export async function startTestGateway(
     embeddingTimeoutMs?: number;
     /** The semantic cache over an in-memory store; none = no cache. */
     cache?: { readTimeoutMs?: number };
+    /** Registry prompt labels; `promptLabels` can be changed, then `prompts.reload()`. */
+    prompts?: LabeledPrompt[];
   } = {},
 ) {
   const mock = createMockLlmServer({ firstTokenMs: 5, tokenDelayMs: 1, tokens: 12 });
@@ -233,7 +236,11 @@ export async function startTestGateway(
         readTimeoutMs: options.cache.readTimeoutMs ?? 250,
       })
     : undefined;
+  const promptLabels = options.prompts ?? [];
+  const prompts = new PromptStore(async () => promptLabels);
+  await prompts.init();
   const app = createApp({
+    prompts,
     guardrails: guard.guardrails,
     piiGuard: guard.piiGuard,
     previewSampler: options.previewSampler ?? KEEP_ALL_PREVIEWS,
@@ -272,6 +279,8 @@ export async function startTestGateway(
     /** The cache's entries (when `cache` is on); `failing` simulates Redis/Postgres down. */
     cacheStore,
     embeddings,
+    prompts,
+    promptLabels,
     latencySamples: routing.latencySamples,
     resetResilience: routing.resetResilience,
     /**
