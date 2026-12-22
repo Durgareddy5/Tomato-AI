@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Build output (never committed; CI and Docker build from source)
+dist/
+*.tsbuildinfo
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Test and tooling output
+coverage/
+loadtest/results/*.json
+*.log
+logs/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json

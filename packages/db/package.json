@@ -1,0 +1,24 @@
+{
+  "name": "@tomato/db",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Postgres pool, Redis client and the SQL migration runner.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "migrate": "tsx --env-file-if-exists=../../.env src/cli/migrate.ts"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.23.1"
+  },
+  "dependencies": {
+    "@tomato/core": "workspace:*",
+    "@tomato/observability": "workspace:*",
+    "ioredis": "^6.2.0",
+    "pg": "^8.23.1",
+    "zod": "^4.6.7"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "@tomato/core",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Shared building blocks: env config, errors (OpenAI-compatible), ids.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "uuid": "^14.0.3",
+    "zod": "^4.6.7"
+  }
+}
