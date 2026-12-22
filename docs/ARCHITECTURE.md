@@ -172,17 +172,17 @@ A module gets a `dto` file only when it returns API output (e.g. gateway `auth` 
 | 1 | request-id | Attaches `x-request-id`, starts the timers | n/a |
 | 2 | validate | zod check against the OpenAI request schema | 400 `invalid_request_error` |
 | 3 | auth | `sha256(key)` → team + policy, read from in-memory config | 401 |
-| 4 | rate limit | Redis Lua sliding window per key | 429 `rate_limit_exceeded` + `Retry-After` |
-| 5 | budget | ₹ and tokens spent + estimate ≤ limit | 429 `budget_exceeded` |
+| 4 | admission | **One** Redis Lua call: the key's sliding-window RPM, release of expired reservations, and the team's budget counters (§7.1–7.2). If Redis is down: per-process RPM, and **503** for teams with a budget (fail closed) | 429 `rate_limit_exceeded` + `Retry-After`; 503 `budget_unavailable` |
+| 5 | budget plan | In memory, after routing (stage 8): which candidates the team can afford, at which output cap. The reservation itself is made per attempt, in stage 9 (§7.2) | 429 `budget_exceeded` (no provider is called) |
 | 5b | prompt render | If the request names a prompt (`name@label` + variables), resolve it from in-memory config, validate the variables, render, apply the version's `config` (§11.1) | 400 `invalid_prompt_variables` / 404 `prompt_not_found` |
 | 6 | guardrails IN | **PII tokenization** (§8), blocked-topic check | 400 `content_policy_violation` |
 | 7 | semantic cache | Only on routes with `cache_scope` ≠ `none` and no personalization signals: exact hash (Redis), then embedding search (pgvector), with guards (§9) | n/a (hit → stage 10) |
 | 8 | router | Pure function (§6.1–6.2): an explicit catalog model goes first, `auto` or an unknown model resolves by policy; drops ineligible, breaker-OPEN and 429-cooling-down models; ranks by strategy | 400 `no_capable_model` when no model supports the request |
-| 9 | provider call | Failover loop over the candidates (§6.3–6.5). Chaos (§6.7) is injected here, per attempt, before any network call | 502 `all_providers_failed`; 429 `providers_rate_limited` + `Retry-After` when every candidate is rate limited by its provider (§6.3) |
+| 9 | provider call | Failover loop over the candidates (§6.3–6.5). Per attempt: chaos (§6.7), then the **budget reservation** for that model (Lua), then the call | 502 `all_providers_failed`; 429 `providers_rate_limited` + `Retry-After` when every candidate is rate limited by its provider (§6.3); 429 `budget_exceeded` if no reservation fits |
 | 10 | guardrails OUT | JSON-schema validation + 1 repair retry (non-stream); **PII restore** for the calling team (§8) | n/a |
 | 11 | respond | JSON, or OpenAI-format SSE ending in `data: [DONE]` | n/a |
 | — | **The hot path ends here** | | |
-| 12 | **request finalizer** (runs once on `finish`, `close` or error; §10.3) | Settle usage (`usage` stream), write the cache entry, `XADD` the trace, dispatch shadow traffic | Never blocks the client, and never depends on delivery |
+| 12 | **request finalizer** (runs once on `finish`, `close` or error; §10.3) | **Settle** (§7.2) once both the response has ended and the handler has finished: one Lua call charges the actual cost and appends the event to the `usage` stream. Then the cache entry, the trace `XADD`, shadow traffic | Never blocks the client, and never depends on delivery |
 
 **Gateway overhead** = total time − provider time. It's recorded on every trace; the target is p95 < 50 ms.
 
@@ -226,7 +226,7 @@ The gateway sits between the application and the provider, so it must pass token
 
 ### 5.2 Hot-path performance budget (overhead p95 < 50 ms)
 
-**Rule: no unnecessary database calls on the hot path.** For a request with no cache: **zero Postgres calls, one Redis round trip**, about 2–5 ms of overhead.
+**Rule: no unnecessary database calls on the hot path.** For a request with no cache: **zero Postgres calls and two Redis round trips** (admission, model health), plus **one per attempt** for a team with a budget (its reservation); about 2–5 ms of overhead.
 
 | Technique | Detail |
 |---|---|
@@ -234,7 +234,7 @@ The gateway sits between the application and the provider, so it must pass token
 | Hashed key lookup | Key hash = **HMAC-SHA-256(key, server pepper)**. A fast hash is safe because keys are long and random (high entropy); bcrypt is designed for human passwords and takes ~100 ms on purpose. The pepper means a leaked database alone can't be used to test candidate keys |
 | Revocation | Revoking a key (or suspending a team) → commit → `PUBLISH config:changed` → every gateway evicts it **immediately** (measured: same millisecond; integration test asserts < 1 s). Messages carry the key **hash**, never the key. Pub/sub drops messages sent while a subscriber is disconnected, so on every **re**connect the gateway clears its whole auth cache; plus a 60 s TTL as the last safety net |
 | Negative key cache | Unknown key hashes are cached for 60 s (`negkey:*`), so spamming invalid keys can't overload Postgres |
-| One Redis round trip | One Lua script does the rate limit and the budget reservation; one more reads breaker and cooldown state for every model at once |
+| Few Redis round trips | One Lua script does the RPM check, releases expired reservations and reads the budget counters; one more reads breaker and cooldown state for every model at once. The reservation is a third, per attempt, because it is sized for the model being tried (§7.2); teams without a budget skip it. Settle runs after the response |
 | PII vault in Redis | Encrypted values with a TTL in Redis; the audit goes to Postgres asynchronously (§8.2) |
 | Warm connection pools | undici keep-alive pools to Gemini and Groq, opened at startup, so no TLS handshake per request |
 | Async logging | pino with an async transport, so logging never blocks the event loop |
@@ -243,7 +243,7 @@ The gateway sits between the application and the provider, so it must pass token
 | **Embedding time limit** | The embedding call is the only stage whose p95 can exceed the whole budget (it's a network call, and its tail can pass 80 ms). It gets a hard **30 ms limit**: on timeout the semantic lookup is skipped and the request goes to the provider (fail-open, `cache_decision: bypass:embed_timeout`). The worst-case overhead on cache routes is then capped at about 40 ms |
 | PII look-ahead only when needed | The stream relay buffers a chunk only when it ends with a possible partial PII token (an open `[` with no `]`); every other chunk passes through immediately |
 
-**Estimated cost per stage (no cache):** parsing and validation 0.5–2 ms · auth < 0.1 ms · Lua rate limit + reservation 0.5–1 ms · render < 0.1 ms · PII detection 0.2–1 ms · vault write ~0.5 ms (only when PII is found) · routing < 0.1 ms · building the provider request 0.5–1 ms → **about 3–6 ms at p50, 10–15 ms at p95** under 50 concurrent streams. These are estimates. Real p95 depends on network conditions, Redis operations, serialization and the deployment environment, so **the 50 ms target is something we benchmark (§17), not something we assume.**
+**Estimated cost per stage (no cache):** parsing and validation 0.5–2 ms · auth < 0.1 ms · Lua admission + reservation 0.5–1 ms · render < 0.1 ms · PII detection 0.2–1 ms · vault write ~0.5 ms (only when PII is found) · routing < 0.1 ms · building the provider request 0.5–1 ms → **about 3–6 ms at p50, 10–15 ms at p95** under 50 concurrent streams. These are estimates. Real p95 depends on network conditions, Redis operations, serialization and the deployment environment, so **the 50 ms target is something we benchmark (§17), not something we assume.**
 
 **How overhead is measured:** total − provider time; for streams, gateway TTFT − provider TTFT. Measured inside the gateway and recorded on every trace.
 | Everything else off the hot path | Settle, cache write, traces, shadow, latency statistics: all in the request finalizer (§10.3), never awaited by the client |
@@ -259,8 +259,8 @@ The gateway never picks a provider blindly. It applies the **team's routing poli
 
 - **Policy lookup:** (team, `X-Tomato-Route`) → team default → platform default. `"model": "auto"` or an unknown model always resolves through the policy.
 - **Strategies** (primaries are ranked; fallbacks keep their policy order after them; ties keep policy order):
-  - `cheapest`: the **estimated cost of this request**: estimated input tokens × input price + expected output tokens × output price, using the catalog price in force today (`priceAt`, so dated price changes such as Gemini 3.6 Flash on 2027-01-01 apply automatically). Prices are the providers' published USD prices per 1M tokens, checked 2026-12-22 and pinned by tests; budgets convert to ₹ (§7).
-    - Input estimate: characters / 4, plus 4 tokens per message (including tool calls and tool definitions). Expected output: `max_tokens` if set, else 500. Deliberately simple: it only has to rank models, and it runs in microseconds on the hot path.
+  - `cheapest`: the **estimated cost of this request in ₹**: estimated input tokens × input price + expected output tokens × output price, at the price version in force now from `provider_pricing` (loaded into memory at startup, §7.3), converted at that version's own exchange rate. Dated price changes (such as Gemini 3.6 Flash on 2027-01-01) apply automatically. Prices are the providers' published USD prices per 1M tokens, checked 2026-12-22 and pinned by tests.
+    - Input estimate: characters / 4, plus 4 tokens per message (including tool calls and tool definitions). Expected output: `max_tokens` if set, else 500. Deliberately simple: it only has to **rank** models, and it runs in microseconds on the hot path. It never decides money: budget reservations use a guaranteed upper bound instead (§7.2), and charges use the provider's usage (§7.3).
   - `fastest`: rolling p50 per model from the last 200 samples in Redis (time to first token for streams, total time otherwise), refreshed into memory every 5 s. Models without samples go after measured ones. Failed and chaos attempts are never sampled.
   - `quality`: a score from the catalog tier (quality 3, balanced 2, fast 1).
 - **The policy is not an allow-list.** It decides how `auto` is routed and which models serve as fallbacks. An explicitly requested catalog model is always tried first, even when the policy doesn't list it; the policy's models then follow as its fallbacks. Restricting teams to certain models (`allowed_models`) is future work (README).
@@ -334,8 +334,8 @@ Implemented in `apps/backend/gateway/src/resilience/failover.ts`. Breaker and co
 The customer never notices a fallback: they get a normal OpenAI-format response.
 
 ### 6.6 Transparency for the team
-- Response headers: `X-Tomato-Provider`, `X-Tomato-Model`, `X-Tomato-Fallback` (`true` when the served model is not the first choice), `X-Tomato-Attempts`, `X-Tomato-Request-Id`.
-- `X-Tomato-Attempts` lists every attempt as `provider/model=outcome`, separated by `;`, for example `groq/openai/gpt-oss-20b=chaos;gemini/gemini-3.1-flash-lite=ok`. A same-model retry appears twice. Outcomes: `ok`, `chaos`, `probe_busy`, `deadline`, or the error kind (`server`, `timeout`, `network`, `rate_limit`, `auth`, …). Error responses carry it too.
+- Response headers: `X-Tomato-Provider`, `X-Tomato-Model`, `X-Tomato-Fallback` (`true` when the served model is not the first choice), `X-Tomato-Attempts`, `X-Tomato-Request-Id`; for limits and output caps, the headers listed in §7.1–7.2.
+- `X-Tomato-Attempts` lists every attempt as `provider/model=outcome`, separated by `;`, for example `groq/openai/gpt-oss-20b=chaos;gemini/gemini-3.1-flash-lite=ok`. A same-model retry appears twice. Outcomes: `ok`, `chaos`, `budget` (the team's budget could not cover this model's reservation, so it was skipped: no call, no retry, no effect on its health), `probe_busy`, `deadline`, or the error kind (`server`, `timeout`, `network`, `rate_limit`, `auth`, …). Error responses carry it too.
 - Each failed attempt is also logged with the provider's status and (truncated) error body, because a successful fallback hides it from the client.
 - The response's `model` field names the model that **actually** answered.
 - Each trace records `routing_reason` (for example `strategy=fastest; groq skipped (chaos); gemini-flash chosen (p50 420ms)`) and the attempt chain: provider, model, error class, latency, and whether a retry was used.
@@ -396,28 +396,39 @@ A second model is configured per provider as an extra fallback target, because f
 ## 7. Budgets, limits, accounting
 
 ### 7.1 Rate limits
-- Per-key RPM: a sorted-set sliding window updated by an atomic Lua script.
+- Per-key RPM: a sorted-set sliding window (60 s), checked by the same atomic Lua script that admits the request (§7.2).
 - Responses carry `X-RateLimit-Limit/Remaining/Reset`. When the limit is hit → `429` with `error.code = rate_limit_exceeded` and `Retry-After`.
+- **Redis down:** each gateway process enforces its share of the limit in memory, `floor(rpm / GATEWAY_REPLICAS)` (at least 1), so the fleet together stays within `rpm`. Teams without a budget keep working; teams with one get `503` (§7.2).
 
 ### 7.2 Budgets: teams cannot exceed them, even under concurrency
-A plain "check, then charge afterwards" lets 20 simultaneous requests all pass the check before any is charged. So budgets use **reserve → settle**:
+A plain "check, then charge afterwards" lets 20 simultaneous requests all pass the check before any is charged. So budgets use **reserve → settle**, with every decision made by one atomic Lua script in Redis.
 
-1. **Reserve (atomic Lua script):** worst-case cost = input tokens + `max_tokens` (a default cap is applied when the client sets none), priced at the most expensive eligible model. If `limit − spent − reserved ≥ worst case`, then `reserved += worst case`; otherwise → `429` with `error.code = budget_exceeded`. Token budgets work the same way.
-2. **Settle (after the response):** `spent += actual cost` (from the provider's `usage`), `reserved −= worst case`. Reservations carry a TTL, so a crashed request can't hold budget forever.
-3. **Result:** spend can never exceed the limit. A stream can't overspend, because `max_tokens` bounds its output.
+**The steps of one request:**
+
+1. **Admission** (one Lua script, before routing): the RPM check, release of expired reservations (crashed requests), and a read of the team's counters (spent today, spent this month, held in flight).
+2. **Budget plan** (in memory, after routing): for each route candidate, the reservation it would need = input upper bound × input price + output cap × output price, in micro-rupees, rounded up. Candidates that fit with their full output cap come first, in route order; then, only when the client set no cap, the rest with the default cap lowered to the largest value that still fits, if that is at least 256 tokens. None fits → `429 budget_exceeded`, and no provider is called. A used-up budget (₹ or tokens) gets `429` even for a free model: "over budget = 429" is the clear rule.
+3. **Reserve, per attempt** (Lua): the request's reservation is **set** to this attempt's amount, replacing the previous attempt's, not added to it. Only a growing amount is checked against the limits (`spent + held − old + new ≤ limit`, for every period); a shrinking one always succeeds. If it doesn't fit (others spent in the meantime), that model is skipped with outcome `budget` (§6.6) and the next one is tried.
+4. **Settle, once** (Lua), after the response has ended and the handler has finished: `spent += actual cost` for today and this month, the reservation is released, and a `SET NX` marker `settle:{request_id}` makes a second settle a no-op. A retry or a crash at the wrong moment can never charge twice. A failed request settles what it consumed (usually nothing), which releases its reservation.
+
+**Result:** spend can never exceed the limit. A stream can't overspend, because the output cap sent upstream bounds it, and the input bound is a true upper bound.
+
+**Sizing the reservation:**
+- **Output cap.** A client's `max_tokens` / `max_completion_tokens` is never changed (if both are sent and differ → `400`). Without one we apply a default: `DEFAULT_MAX_OUTPUT_TOKENS` (4096), or a per-model value. Response headers say what was used: `X-Tomato-Max-Tokens`, `X-Tomato-Max-Tokens-Source` (`client`, `default` or `lowered`). When a lowered cap cut the answer, `X-Tomato-Truncated` says what was cut (`text`, `tool_call_arguments` or `json_output`).
+- **Input upper bound:** UTF-8 bytes of the messages, tools, tool choice and response format, + 8 tokens per message, + 256 per request. A tokenizer never produces more tokens than bytes; the allowances cover chat-template markup (sized from recorded calls, and a test replays every recorded call to check the bound holds). This only sizes the reservation; charges always use the provider's usage (§7.3).
+- **Price:** the full input price (cache discounts are only known afterwards), at the price version in force (§7.3).
+- **Reservation TTL:** the model's total timeout + 5 minutes. After that, the next admission for the team releases it, so a crashed gateway can't hold budget forever.
+
+**Redis keys** (per team; IST periods, so "today" is an Indian day): `budget:{team}:d:{YYYY-MM-DD}` and `budget:{team}:m:{YYYY-MM}` (spent: `micro_inr`, `tokens`), `budget:{team}:held` (in flight), `budget:{team}:resv` (one entry per request), `budget:{team}:resv:exp` (expiry times). Money is held as integer micro-rupees, exact in Redis. Period counters expire 24 h after their period ends. A request that crosses midnight is charged to the period it was admitted in. Full list in §13.7.
 
 - **Why the reservation decision is in Redis, not Postgres:** doing it with Postgres row locks (`SELECT … FOR UPDATE` on the team's budget row) would queue every concurrent request from the same team behind one lock, and p95 would climb exactly when a team is busiest. The atomic decision is made in Redis; the **durable record** is in Postgres.
 - **Durable records (Postgres is the truth):**
-  - Every reserve and settle event is published to the dedicated **`usage` stream**. Unlike traces, it is **never sampled and never dropped**: entries are trimmed only after acknowledgement.
-  - A ledger writer (its own consumer group in the trace-worker) writes `usage_reservations` and the append-only **`usage_ledger`**, idempotent on `request_id`.
-  - If the stream can't be written to, the gateway inserts directly into Postgres. This happens after the response, so it's still off the hot path.
-- **Reconciliation:** every minute a job (holding `lock:reconcile`) compares each team's Redis `spent` with `SUM(usage_ledger)` for the period, corrects any drift, and alerts if the drift is larger than rounding. After a Redis loss, counters are rebuilt from the ledger.
-- **Idempotent settle:** settling is keyed by `request_id`, with a `SET NX` settle marker inside the same Lua script. A retry or a crash at the wrong moment can never charge twice.
-- **Fallback top-up:** before each fallback attempt, the reservation is topped up atomically if previous attempts consumed tokens. The final settle sums every attempt's actual cost. If the top-up fails → stop with `budget_exceeded`.
-- **Client disconnect:** still settles, with the provider's usage if available, otherwise the estimate (flagged).
-- Periods (daily or monthly) reset automatically through period-keyed counters: `budget:{team}:{period}`.
-- A **warning at 80%**, shown on the dashboard and in the `X-Tomato-Budget-Warning` header.
-- Response headers: `X-Tomato-Budget-Remaining-INR`, `X-Tomato-Budget-Remaining-Tokens`.
+  - Every reserve, settle and expiry appends an event to the **`usage` stream** with `XADD` **inside the same Lua script**. So the stream is an exact journal of the counters: an event exists if and only if the change happened (a refused reserve or a duplicate settle writes nothing). Unlike traces, it is **never sampled and never dropped**.
+  - The **ledger writer** (consumer group `ledger-writers` in the trace-worker) reads batches, writes `usage_reservations` and the append-only **`usage_ledger`** in one transaction per batch, and only then acknowledges and deletes the entries. Writes are idempotent and order-independent, so redelivery and reordering are harmless: a ledger row is inserted `ON CONFLICT (request_id, kind) DO NOTHING`, and a reservation row's status only moves forward (`held` → `expired` → `settled`/`released`). Entries left pending by a crashed worker are reclaimed (`XAUTOCLAIM`) after 60 s. An entry that can never be written (invalid, or a permanent data error, found by retrying the batch's entries one by one) goes to the dead-letter stream `usage:dead`, so one bad entry can't block the rest.
+  - If Redis fails at settle time, the gateway writes the charge straight to Postgres (`ledger_direct`). This happens after the response, so it's still off the hot path.
+- **Redis down: fail closed.** A team with a budget gets `503 budget_unavailable` (`Retry-After: 5`) until Redis is back: a gateway replica on its own can't know what the others have spent, so serving would risk overspending. Teams without a budget keep working (§7.1).
+- **Reconciliation** (trace-worker, every minute, holding `lock:reconcile`): for each team with charges this month, it sums the ledger for the current IST day and month and **raises** the Redis counters to match if they are lower (for example after a Redis restart lost them, or a `ledger_direct` charge). It never lowers them: Redis can briefly be ahead of the ledger (events not written yet), and lowering would let a team overspend. If Redis stays above the ledger for 3 runs in a row, it logs a warning.
+- **Warnings:** `X-Tomato-Budget-Warning` lists each limit at or above its `warn_pct` (default 80), counting spent + in flight, e.g. `monthly_inr=85%`. Also shown on the dashboard.
+- Response headers: `X-Tomato-Budget-Remaining-INR` (6 decimals, never below 0), `X-Tomato-Budget-Remaining-Tokens`: the tightest of the team's periods.
 
 ### 7.3 Accounting
 - **Provider-reported usage is the source of truth.** Each adapter maps its provider's usage fields into one standard `{prompt_tokens, completion_tokens, cached_tokens}` shape, tested against **recorded real responses**.
@@ -440,16 +451,16 @@ A plain "check, then charge afterwards" lets 20 simultaneous requests all pass t
 
   | `kind` | What | Charged to |
   |---|---|---|
-  | `charge` | The LLM call (every attempt summed, including the repair retry) | The calling team |
+  | `charge` | The LLM call: the attempt that served the response (later, also the JSON repair retry, Phase 7) | The calling team |
   | `embedding` | The semantic-cache or blocked-topic embedding call | The calling team |
   | `shadow` | Shadow traffic to a candidate model | A **platform** account (never the team's budget) |
   | `eval` | Eval runs | The eval team |
   | `adjustment` | Corrections (e.g. from reconciliation) | The affected account |
 
-- **Rounding:** each entry is stored at `numeric(14,6)`; rounding happens only for display. Totals are sums of the exact values.
+- **Rounding:** the ledger stores exact values: `cost_usd numeric(24,12)` and `cost_inr numeric(28,16)` hold a per-token price × tokens × rate without loss. Redis counters hold integer micro-rupees, each charge **rounded up**, so Redis can only be slightly ahead of the ledger, never behind (reconciliation compares on the same rounding). Rounding for display happens only at the edges.
 - **What we can't reconcile on the free tier:** the provider bills ₹0, so there is no invoice to compare against. In production, a job would compare the ledger with the providers' billing exports.
-- Accounting includes the tokens from failed attempts, from the JSON repair retry, and from streams (`stream_options.include_usage` is always requested from the provider; the usage chunk is forwarded only if the client asked for it). Cache hits cost ₹0.
-- **Estimates** use a real tokenizer, **never character counts**, and only for: (a) the pre-request reservation, which is always settled to actual usage; and (b) the rare case where usage never arrives (e.g. a client disconnect). Such traces are flagged `usage_estimated: true`, and the share of estimated traces is shown on the dashboard (it should be close to 0%).
+- **What is charged:** the attempt that served the response, at the price version in force when it was routed. A failed attempt (error, timeout, chaos) returns no usage from the provider, so it is not charged; its reservation is simply replaced by the next attempt's. Streams are charged like any other response (`stream_options.include_usage` is always requested from the provider; the usage chunk is forwarded only if the client asked for it). Cache hits cost ₹0.
+- **Estimates:** a charge is **never** made from characters or bytes. The reservation uses a guaranteed upper bound (UTF-8 bytes, §7.2), and is always settled to actual usage. Only when a served response's usage never arrives (a client disconnect mid-stream, or a stream that broke before its usage chunk) is the charge estimated, with a real tokenizer (o200k, loaded lazily, after the response). Such charges are flagged `estimated` in the ledger and `usage_estimated: true` on the trace, and the share of estimated traces is shown on the dashboard (it should be close to 0%).
 - ₹ = (prompt − cached) × input price + cached × cached-input price (when the provider reports cached tokens) + completion × output price, × the configured exchange rate. On the free tier, this is what the request *would* cost.
 - **Prices** come from the versioned `provider_pricing` table (price changes need no deploy). Providers price in USD and we bill in ₹, so each pricing row also stores the **`usd_inr_rate`** in effect. Each ledger entry stores the `pricing_id` **and** the rate used, so every past cost can be reproduced exactly.
 - **Reconciliation test:** for recorded real responses, stored usage must **exactly equal** the provider-reported usage.
@@ -799,7 +810,7 @@ Each service connects as its own database role with the minimum permissions it n
 
 | Schema | Owner (writes) | Others |
 |---|---|---|
-| `platform` | control-plane | gateway: **read-only** on configuration, read and write `semantic_cache`, insert-only on `usage_ledger` / `usage_reservations` (fallback path); eval-runner: read and write eval tables; trace-worker (ledger writer): insert-only on `usage_ledger`, insert/update on `usage_reservations`, insert on `provider_health_events` |
+| `platform` | control-plane | gateway: **read-only** on configuration, read and write `semantic_cache`, insert-only on `usage_ledger`, insert/update on `usage_reservations` (the `ledger_direct` fallback, which writes exactly what the ledger writer would); eval-runner: read and write eval tables; trace-worker (ledger writer): insert-only on `usage_ledger`, insert/update on `usage_reservations`, insert on `provider_health_events` |
 | `obs` | trace-worker | control-plane and mcp-server: read |
 | `refund` | refund-agent | **no other service**, because it stands in for a separate business application |
 
@@ -848,9 +859,9 @@ provider_pricing · provider_health_events · audit_logs · pii_restore_audit
 | Table | Key columns | Notes |
 |---|---|---|
 | `budgets` | `team_id`, `period` (daily/monthly), `limit_inr numeric`, `limit_tokens`, `warn_pct`; unique (team, period) | Limits |
-| `usage_reservations` | `request_id` (PK), `team_id`, `reserved_inr`, `reserved_tokens`, `status` (held · settled · expired), `created_at`, `settled_at` | Durable record of every reservation; written asynchronously from the `usage` stream |
-| `usage_ledger` | `id`, `request_id`, `account_id` (team or platform), `key_id`, `provider`, `model`, **`pricing_id`**, **`usd_inr_rate`**, `prompt_tokens`, `cached_tokens`, `completion_tokens`, `reasoning_tokens`, `cost_usd numeric(14,6)`, `cost_inr numeric(14,6)`, `kind` (charge · embedding · shadow · eval · adjustment), `usage_estimated`, `created_at` | **Append-only and immutable** (a trigger rejects `UPDATE`/`DELETE`). Idempotency: a partial unique index on `(request_id, kind)` where `kind <> 'adjustment'`. Corrections are new `adjustment` entries. Index `(account_id, created_at)` |
-| `v_budget_usage` (view) | `account_id`, period, `SUM(cost_inr)`, `SUM(tokens)` (excluding `shadow`, which is charged to the platform account) | Spend per period, computed from the ledger: the **true** figure |
+| `usage_reservations` | `request_id` (PK), `team_id`, `key_id`, `reserved_inr numeric(28,16)`, `reserved_tokens`, `status` (held · expired · settled · released), `created_at` (admission time), `settled_at` | Durable record of every reservation; written asynchronously from the `usage` stream. Status only moves forward, so events can arrive in any order. Index `(team_id, created_at)` |
+| `usage_ledger` | `id`, `request_id`, `team_id` (NULL = the platform account, for shadow traffic), `key_id`, `kind` (charge · embedding · shadow · eval · adjustment), `provider`, `model`, **`pricing_id`**, **`usd_inr_rate`**, `prompt_tokens`, `cached_tokens`, `completion_tokens`, `reasoning_tokens`, `cost_usd numeric(24,12)`, `cost_inr numeric(28,16)`, `usage_estimated`, `note` (why, for adjustments), `created_at` | **Append-only and immutable** (a trigger rejects `UPDATE`/`DELETE`). Idempotency: a partial unique index on `(request_id, kind)` where `kind <> 'adjustment'`. Corrections are new `adjustment` entries. Checks: cached ≤ prompt, reasoning ≤ completion, only adjustments negative, every priced row names its price and rate. Index `(team_id, created_at)` |
+| `v_budget_usage` (view) | `team_id`, period (daily · monthly), `period_start`, `spent_inr`, `spent_tokens` | Spend per team and **IST** period, computed from the ledger: the **true** figure. Shadow costs belong to the platform account (`team_id` NULL), so they never count against a team |
 | `provider_pricing` | `id`, `provider`, `model`, `input_per_1m`, `cached_input_per_1m`, `output_per_1m` (reasoning tokens use the output rate), `embedding_per_1m`, `currency` (USD), `usd_inr_rate`, `effective_from`, `effective_to` | **Versioned prices.** A price change needs no deploy, and every past cost can be reproduced from the `pricing_id` stored on its ledger row. Seeded from `catalog.ts` |
 
 **Provider health**
@@ -920,7 +931,10 @@ customers ──< orders ──< refunds (unique order_id)
 | Key | Type | Purpose | TTL |
 |---|---|---|---|
 | `rl:{key_id}` | Sorted set | Sliding-window RPM | 60 s |
-| `budget:{team}:{period}` | Hash (`spent`, `reserved`) | Atomic reserve and settle | End of period |
+| `budget:{team}:d:{YYYY-MM-DD}`, `budget:{team}:m:{YYYY-MM}` | Hash (`micro_inr`, `tokens`) | Spent in the IST day / month; charged by settle, raised by reconciliation | End of period + 24 h |
+| `budget:{team}:held` | Hash (`micro_inr`, `tokens`) | Total reserved by requests in flight | 7 days, refreshed on write |
+| `budget:{team}:resv` | Hash (`request_id` → `micro_inr:tokens`) | Each request's current reservation, so a later attempt replaces it | 7 days, refreshed on write |
+| `budget:{team}:resv:exp` | Sorted set (`request_id` by expiry) | Reservations of crashed requests, released by the next admission | 7 days, refreshed on write |
 | `settle:{request_id}` | String | Idempotent-settle marker | 24 h |
 | `cb:{provider}:{model}` | Hash (state, opened_at, cooldown_ms, streak, seq) | Circuit breaker, per model | 24 h, refreshed on write |
 | `cb:{provider}:{model}:all`, `…:fail` | Sorted sets | Requests and failures in the 30 s window | Window |
@@ -932,15 +946,16 @@ customers ──< orders ──< refunds (unique order_id)
 | `idem:{team}:{key}` | String (response or in-flight marker) | `Idempotency-Key` | 24 h |
 | `negkey:{hash}` | String | Negative cache for invalid keys | 60 s |
 | `traces` | Stream, consumer group `trace-workers` | Trace queue (may be sampled or dropped under pressure) | MAXLEN ~1e6 |
-| `usage` | Stream, consumer group `ledger-writers` | Reserve and settle events → `usage_reservations` / `usage_ledger`. **Never sampled, never dropped**: trimmed only after entries are acknowledged | Trim after ack |
+| `usage` | Stream (field `e`: versioned JSON event), consumer group `ledger-writers` | Reserve, settle and expire events, appended inside the budget Lua scripts → `usage_reservations` / `usage_ledger`. **Never sampled, never dropped**: an entry is deleted (`XACK` + `XDEL`) only after its rows are committed | Deleted after commit |
+| `usage:dead` | Stream | Usage entries that can never be written (invalid, or a permanent data error), kept with the reason for an operator | None |
 | `config:snapshot` | String (versioned JSON) | Full configuration snapshot written by the control plane; gateway replicas start from it even if Postgres is down | n/a |
-| `lock:{name}` | String (`SET NX PX`) | Short distributed locks (partition maintenance, reconciliation) | Seconds |
+| `lock:{name}` | String (`SET NX PX`, random token; released only by its holder, via compare-and-delete) | Short distributed locks: `lock:reconcile` (one reconciler at a time), partition maintenance | Seconds (`lock:reconcile`: 55 s) |
 | `config:changed` | Pub/sub channel | Configuration and prompt reload | n/a |
 
 ### 13.8 Data-type conventions
 | Choice | Why |
 |---|---|
-| `numeric(14,6)` for money, never float | Floats can't represent ₹0.1 exactly; rounding errors add up across millions of requests |
+| Exact `numeric` for money, never float: `numeric(14,4)` for limits, `numeric(24,12)` / `numeric(28,16)` for costs; integer micro-rupees in Redis | Floats can't represent ₹0.1 exactly; rounding errors add up across millions of requests. A cost is a per-token price × tokens × rate, so it needs more decimals than a limit does |
 | UUID v7 for IDs | Unique without coordination and **time-ordered**, so B-tree inserts stay efficient |
 | `timestamptz` everywhere | Unambiguous instants, stored in UTC |
 | `jsonb` only where the shape varies (timings, attempts, settings, eval inputs) | Fixed, queried fields stay normal columns, so queries and indexes stay fast |
@@ -957,10 +972,10 @@ customers ──< orders ──< refunds (unique order_id)
 |---|---|
 | One provider | Retry → fallback → the breaker opens |
 | All providers | 502 with the attempt chain recorded in the trace |
-| Redis | Cache skipped; rate limiting falls back to an in-process limiter; budgets are enforced per replica against the last known remaining amount divided by the replica count (conservative); traces buffered in memory; breaker state kept per process; PII uses `mask` mode (fail closed) |
-| Postgres | Gateway serves from in-memory config; semantic vector lookup skipped; PII restore audit buffered; the trace worker waits |
+| Redis | Cache skipped; rate limiting falls back to an in-process limiter (each replica allows `floor(rpm / GATEWAY_REPLICAS)`, at least 1); **budgets fail closed**: a team with a budget gets `503 budget_unavailable` until Redis is back, a team without one keeps working; if Redis fails between a request's reservation and its settle, the charge is written straight to the Postgres ledger (`ledger_direct`); traces buffered in memory; breaker state kept per process; PII uses `mask` mode (fail closed) |
+| Postgres | Gateway serves from in-memory config; semantic vector lookup skipped; PII restore audit buffered; the trace worker waits: usage events stay in the `usage` stream (unacknowledged) and are written when Postgres is back; budgets keep working, since counters are in Redis |
 | Control plane | Gateway unaffected |
-| Trace worker | The stream accumulates and drains when the worker restarts |
+| Trace worker | The streams accumulate and drain when the worker restarts. Entries a crashed worker had read but not written are reclaimed by another (`XAUTOCLAIM`, after 60 s); a usage entry that can never be written goes to `usage:dead` instead of blocking the rest |
 
 ---
 
@@ -1010,7 +1025,7 @@ The client-facing API keeps OpenAI response semantics, because the evaluators' t
 | Tool calls | `message.content: null` when the response is only tool calls; `tool_calls[{id, type: "function", function: {name, arguments: "<JSON string>"}}]` (the provider's tool-call id is kept, so tool results map back without a translation table); `finish_reason: "tool_calls"` |
 | `finish_reason` mapping | Provider values mapped to `stop` · `length` · `tool_calls` · `content_filter` (e.g. max tokens → `length`, safety → `content_filter`) |
 | Streaming | §5.1: chunk shape, `delta.role` first, tool-call deltas, a usage chunk only when requested, `data: [DONE]` |
-| Errors | `{"error": {"message", "type", "param", "code"}}` with the matching HTTP status: 400 `invalid_request_error`, 401 `authentication_error`, 403 `permission_error`, 404 `not_found_error`, 429 (`code`: `rate_limit_exceeded` / `budget_exceeded` for the team's own limits, `providers_rate_limited` for provider capacity) + `Retry-After`, 500 `api_error`, 502/503 provider errors |
+| Errors | `{"error": {"message", "type", "param", "code"}}` with the matching HTTP status: 400 `invalid_request_error`, 401 `authentication_error`, 403 `permission_error`, 404 `not_found_error`, 429 (`code`: `rate_limit_exceeded` / `budget_exceeded` for the team's own limits, `providers_rate_limited` for provider capacity) + `Retry-After`, 500 `api_error`, 502/503 provider errors, 503 `api_error` with `code: budget_unavailable` + `Retry-After` when a team's budget can't be checked (Redis down, §7.2) |
 | Request fields | Supported: `model`, `messages` (system / user / assistant / tool), `tools`, `tool_choice`, `stream`, `stream_options`, `temperature`, `top_p`, `max_tokens` / `max_completion_tokens`, `stop`, `response_format`, `reasoning_effort`, `user` (accepted, never forwarded upstream), `seed`, `presence_penalty`, `frequency_penalty`, `parallel_tool_calls`; text content parts; `developer` role (sent as `system`). **Fields that would change the answer and can't be honoured return a clear 400** with `param` set: `n` > 1, `logprobs`, `top_logprobs`, `logit_bias`, `audio`, non-text `modalities`, `prediction`, image/audio content parts, legacy `functions`/`function_call`. **Bookkeeping fields are accepted and ignored**: `store`, `metadata`, `service_tier`, `n: 1`. Unknown fields are ignored, so newer SDKs keep working |
 | Tomato extensions | Behaviour controls go in `X-Tomato-*` request headers, plus one optional `prompt` request field (§11.1). **No extra fields in response bodies**; metadata travels in `X-Tomato-*` response headers |
 | Cache hits | The same response shape, with a fresh `id` and `created`; only `X-Tomato-Cache: hit` reveals it |
@@ -1124,13 +1139,13 @@ Lets external AI agents interact with the platform through MCP tools.
 | Layer | Scope | Examples |
 |---|---|---|
 | Unit | Pure logic, no I/O | Circuit breaker state machine, retry budget, error classification, sliding-window limiter, **budget reserve/settle under concurrency**, PII detectors (Verhoeff, PAN, phone, Hindi), PII vault crypto and restore, cache guards (entity, negation, write-time check), SSE parser (random splits), prompt template rendering |
-| Integration | Real Postgres and Redis (Docker) | Hot path end to end with the mock provider, trace pipeline (`XADD` → worker → table, crash and redelivery), promotion via pub/sub, eval run with fairness rules |
+| Integration | Real Postgres and Redis (Docker) | Hot path end to end with the mock provider; budget Lua scripts under concurrency; ledger writer (redelivery, out-of-order events, a crashed consumer's entries reclaimed, dead letters); reconciliation (raise only, never lower, the lock); trace pipeline (`XADD` → worker → table); promotion via pub/sub; eval run with fairness rules. Tests never commit ledger rows (rolled-back transactions) and use ids that production can't produce |
 | Compatibility | Official clients | `openai` SDK and LangChain `ChatOpenAI`: non-stream, stream, tool calls, errors |
 | Contract | The evaluators' interface | `/api/eval/team`, `/api/eval/providers`, `X-Tomato-Chaos` for every provider × stream/non-stream × tools, `"model": "auto"`, 429 formats |
 | Agent | Refund scenarios | The §12.6 scenarios, including ownership and prompt injection |
 | Load | G2 | §17 |
 
-**CI (GitHub Actions):** install → format check → lint (ESLint) → typecheck (`tsc --noEmit`) → migrate → unit + integration (service containers) → `pnpm audit`, plus a separate **secret scan** job (gitleaks over the **full git history**, not just the latest commit). Hot-path modules target **≥ 80% coverage**.
+**CI (GitHub Actions):** install → format check → lint (ESLint) → typecheck (`tsc --noEmit`) → migrate → unit + integration (service containers) → `pnpm audit`, plus a separate **secret scan** job (gitleaks over the commits of each push or pull request, so every commit is scanned when it arrives; a full-history scan is run before submitting). Hot-path modules target **≥ 80% coverage**.
 
 ---
 
@@ -1144,6 +1159,15 @@ Lets external AI agents interact with the platform through MCP tools.
 - Topic blocking can be evaded by heavy rephrasing.
 - Hindi PII detection is pattern-based.
 - The G2 load test uses the mock provider by design. The embedding latency is reported separately.
+- **Budgets:**
+  - A lowered output cap is chosen greedily: one request may take the largest cap that fits, leaving less for the requests behind it in the same moment.
+  - When a fallback attempt replaces the reservation, the durable `usage_reservations` row takes the new amount; if the two reserve events of one request arrive in reverse order, the row keeps the older amount. It is an audit figure only: money is in the ledger, and the Redis amount, which enforces the limit, is always current.
+  - Reconciliation only raises Redis counters. If Redis is ever *above* the ledger (for example a settle whose event was dead-lettered), it stays above and is only reported (after 3 runs); the team is under-served slightly, never over budget.
+  - Reconciliation visits teams that have ledger charges this month; a team whose counters are wrong but has no ledger rows isn't visited (the dead-letter stream is where such a gap shows).
+  - With Redis down, a key with `rpm` below the replica count still gets 1 request per minute per replica, so up to `GATEWAY_REPLICAS` per minute.
+  - If Redis and Postgres both fail at the moment of a settle, that charge is lost (logged as `failed`). Two simultaneous store failures are outside what we protect.
+  - The budget scripts append to one global `usage` stream, so on a Redis Cluster their keys would span slots; that would need one usage stream per team slot (hash tags).
+  - Gemini returns at most N − 4 reported tokens for a cap of N (§7.3); the reservation still uses N, so it is slightly generous, never short.
 
 ---
 
@@ -1153,7 +1177,7 @@ Lets external AI agents interact with the platform through MCP tools.
 |---|---|---|
 | Repo is **public**, created after the brief unlocked | GitHub repo settings; creation date visible on the repo | Before the first push (done) |
 | **Commits across all days** | `git log --format='%ad %s' --date=short` shows commits on every working day (22 and 23 Dec). One commit per phase, each a working state | After every phase |
-| **No secrets** in the repo **or its history** | `.env` git-ignored (only `.env.example` tracked); CI gitleaks job scans the full history on every push; manual scan of tracked files for the real key values before submitting; recorded fixtures contain no keys (checked). If a secret ever lands in a commit: **rotate the key first**, then rewrite history | Every push (CI) + final check |
+| **No secrets** in the repo **or its history** | `.env` git-ignored (only `.env.example` tracked); CI gitleaks job scans each push's commits; a full-history gitleaks scan before submitting; manual scan of tracked files for the real key values before submitting; recorded fixtures contain no keys (checked). If a secret ever lands in a commit: **rotate the key first**, then rewrite history | Every push (CI) + final check |
 | **Live link works in an incognito window** | Final run in a private window, logged out, no cache: admin UI login with each test login, refund chat end to end, the README's `curl` examples against the live URL, valid HTTPS certificate, the eval hooks reachable | Phase 5 (first deploy) and Phase 14 (final) |
 | **README.md**: setup, `.env.example`, test logins, feature status, AI usage log | Outline in §25; every command in it is run from a fresh clone before submitting | Phase 14 |
 | **ARCHITECTURE.md**: diagram, data model, trade-offs | §2.1 (diagram), §13 (data model), §24 (trade-offs) | Kept in sync with code each phase |
@@ -1169,7 +1193,11 @@ Each row is a decision explained in more detail elsewhere; this table collects t
 | **Separate services** (gateway, control plane, trace worker, eval runner, agent) | One monolith | The hot path is isolated: an admin query, eval run or trace backlog can't slow team traffic; each part scales on its own | More processes to run and deploy | — (the brief requires this split) |
 | **Provider OpenAI-compatible endpoints** (§6.11) | Native Gemini/Groq SDKs | One adapter for all providers; adding a provider is configuration | Their dialect differences (thought signatures, missing `index`, wrong `finish_reason`) must be normalized by us; native-only features unavailable | A needed feature exists only in a native API |
 | **Zero Postgres calls on the hot path**: in-memory config + pub/sub (§5.2) | Read Postgres per request | Overhead budget; Postgres outage doesn't stop auth for known keys | A revoked key can work up to 60 s if a pub/sub message is lost (normally 0 s) | Revocation must be instant under all failures |
-| **Budget checks in Redis (Lua), money truth in an append-only Postgres ledger** (§7) | Postgres only | Atomic reserve in < 1 ms under concurrency; the ledger keeps exact, auditable costs | Two stores to reconcile; a Redis loss is bounded by open reservations and rebuilt from the ledger | — |
+| **Budget checks in Redis (Lua), money truth in an append-only Postgres ledger** (§7) | Postgres only | Atomic reserve in < 1 ms under concurrency; the ledger keeps exact, auditable costs | Two stores to reconcile; after a Redis loss, counters are raised back from the ledger by reconciliation | — |
+| **Per-attempt reservation, replaced not added** (§7.2) | One reservation at the most expensive candidate | Reserves what the model actually being called could cost, so a team close to its limit can still use a cheaper model, and a fallback never holds two reservations | One Redis call per attempt instead of one per request | — |
+| **`XADD` inside the budget Lua scripts** (§7.2) | Publish usage events from Node after the script | The stream is an exact journal: no crash can leave a counter changed without its event, or the reverse | The scripts touch a global key (a Redis Cluster limitation, §22) | Moving to Redis Cluster |
+| **Fail closed when Redis is down** (§7.2) | Per-replica share of the remaining budget | A replica can't know what the others spent; refusing (503 + `Retry-After`) is the only way to guarantee "never over budget" | Teams with a budget get 503 during a Redis outage (teams without one keep working) | Redis gets HA (replica + failover) |
+| **Reconciliation raises only, never lowers** (§7.2) | Set Redis to the ledger total | Redis is legitimately ahead of the ledger while events are in flight; lowering it would let a team overspend | A counter that is wrongly high stays high (reported after 3 runs) | An operator tool to apply a reviewed correction |
 | **Self-hosted Redis** on the same host | Managed (Upstash, ElastiCache) | Sub-millisecond latency, no per-request cost, no external dependency on the hot path | No managed HA or backups (AOF only) | Moving to multiple hosts |
 | **Redis Streams** for traces and usage (§10) | Kafka, SQS | Already running; consumer groups give at-least-once delivery and replay | Single node, retention bounded by memory | Trace volume outgrows memory or needs multi-day replay |
 | **pgvector** for the semantic cache and topics | Dedicated vector DB | One database to run; filter by team first, then exact distance | Fewer ANN tuning options | Millions of cache rows per team |
