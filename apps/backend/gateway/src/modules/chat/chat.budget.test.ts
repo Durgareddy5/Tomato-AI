@@ -160,6 +160,7 @@ describe('budgets (§7.2)', () => {
     expect(res.status).toBe(429);
     expect(json.error?.code).toBe('budget_exceeded');
     expect(header('retry-after')).toBeNull(); // a used-up budget is not fixed by waiting seconds
+    expect(header('x-should-retry')).toBe('false'); // so OpenAI SDKs do not retry it
     expect(header('x-tomato-budget-remaining-inr')).toBe('0.000000');
     expect(gw.mock.stats.requests).toBe(sent);
     const log = await gw.finalLog(header('x-tomato-request-id')!);

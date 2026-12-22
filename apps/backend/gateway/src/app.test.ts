@@ -99,6 +99,28 @@ describe('POST /v1/chat/completions via the OpenAI SDK', () => {
     );
   });
 
+  it('budget_exceeded is not retried by the SDK (x-should-retry: false)', async () => {
+    const usedUp = gw.keys.add({
+      budgets: { daily: null, monthly: { limitMicroInr: 0n, limitTokens: null, warnPct: 80 } },
+    });
+    let sent = 0;
+    const c = new OpenAI({
+      apiKey: usedUp,
+      baseURL: `${gw.baseUrl}/v1`,
+      maxRetries: 2, // the SDK default: it would send a plain 429 three times
+      fetch: (...args: Parameters<typeof fetch>) => {
+        sent += 1;
+        return fetch(...args);
+      },
+    });
+    const error = await c.chat.completions
+      .create({ model: 'auto', messages })
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(OpenAI.RateLimitError);
+    expect((error as InstanceType<typeof OpenAI.RateLimitError>).code).toBe('budget_exceeded');
+    expect(sent).toBe(1);
+  });
+
   it('rejects behaviour-changing params it cannot honour (400 with param)', async () => {
     const error = await client.chat.completions
       .create({ model: 'auto', messages, n: 2 })

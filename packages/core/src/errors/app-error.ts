@@ -88,8 +88,19 @@ export const Errors = {
       headers: { 'Retry-After': String(Math.max(1, Math.ceil(retryAfterSeconds))) },
     }),
 
+  /**
+   * The team's own budget cannot cover the request (§7.2). No Retry-After:
+   * waiting seconds does not fix a used-up budget. `x-should-retry: false`
+   * tells the official OpenAI SDKs not to retry it automatically (they
+   * retry every 429 by default, twice); the header wins over their rules.
+   */
   budgetExceeded: (message = 'Team budget exceeded for the current period.') =>
-    new AppError(message, { status: 429, type: 'rate_limit_error', code: 'budget_exceeded' }),
+    new AppError(message, {
+      status: 429,
+      type: 'rate_limit_error',
+      code: 'budget_exceeded',
+      headers: { 'x-should-retry': 'false' },
+    }),
 
   /**
    * The budget store (Redis) cannot be reached and this team has a budget:

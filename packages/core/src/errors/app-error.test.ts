@@ -24,6 +24,7 @@ describe('AppError', () => {
     const error = Errors.budgetExceeded();
     expect(error.status).toBe(429);
     expect(error.code).toBe('budget_exceeded');
+    expect(error.headers).toEqual({ 'x-should-retry': 'false' }); // no Retry-After
   });
 
   it('budget unavailable (Redis down, fail closed) is a 503 with Retry-After', () => {
