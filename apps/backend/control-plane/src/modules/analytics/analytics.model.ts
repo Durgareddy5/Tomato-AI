@@ -76,6 +76,8 @@ export interface RollupSums {
   prompt_tokens: string | number;
   completion_tokens: string | number;
   latency_sum_ms: string | number | null;
+  cache_hits: string | number;
+  cache_misses: string | number;
   latency_hist: number[] | null;
   ttft_hist: number[] | null;
   overhead_hist: number[] | null;
@@ -112,6 +114,8 @@ export function percentiles(histogram: readonly number[] | null) {
  * - fallback_rate: requests served by another model than the plan's first.
  * - Latency, TTFT and overhead percentiles count successes only (the
  *   histograms do), and avg latency is over successes too.
+ * - cache.hit_rate: hits over cacheable requests (hits + misses, §9.7);
+ *   bypassed requests (not cacheable at all) are not in it.
  */
 export function toMetrics(s: RollupSums) {
   const requests = toCount(s.requests);
@@ -123,6 +127,8 @@ export function toMetrics(s: RollupSums) {
     client_aborted: toCount(s.client_aborted),
   };
   const fallbacks = toCount(s.fallbacks);
+  const cacheHits = toCount(s.cache_hits);
+  const cacheMisses = toCount(s.cache_misses);
   const latencySum = s.latency_sum_ms === null ? 0 : Number(s.latency_sum_ms);
   return {
     requests,
@@ -135,6 +141,11 @@ export function toMetrics(s: RollupSums) {
     streams: toCount(s.streams),
     usage_estimated: toCount(s.usage_estimated),
     tokens: { prompt: toCount(s.prompt_tokens), completion: toCount(s.completion_tokens) },
+    cache: {
+      hits: cacheHits,
+      misses: cacheMisses,
+      hit_rate: ratio(cacheHits, cacheHits + cacheMisses),
+    },
     latency_ms: {
       avg: successes > 0 ? round1(latencySum / successes) : null,
       ...percentiles(s.latency_hist),

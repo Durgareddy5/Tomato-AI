@@ -154,6 +154,10 @@ export function buildTraceEvent(
     ...candidate,
     ...(input.kind && input.kind !== 'chat' && { kind: input.kind }),
     ...(guardrails && { guardrails }),
+    ...(outcome.cache && { cache: outcome.cache }),
+    ...(billing?.embedding && {
+      embedding: { tokens: billing.embedding.tokens, costInr: billing.embedding.costInr },
+    }),
   });
   if (!parsed.success) {
     return {
@@ -192,6 +196,8 @@ function guardrailsOf(g: RequestContext['outcome']['guardrails']): TraceGuardrai
     }
   }
   if (g.blockedTopic) out.blockedTopic = g.blockedTopic.slice(0, 200);
+  if (g.topicCheck) out.topicCheck = g.topicCheck;
+  if (g.topicSimilarity !== undefined) out.topicSimilarity = g.topicSimilarity;
   if (g.schema) {
     out.schemaResult = g.schema.result;
     out.repair = g.schema.repair;

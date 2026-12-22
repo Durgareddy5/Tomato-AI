@@ -24,6 +24,8 @@ const app = createApp({
   guardrails: container.guardrails,
   piiGuard: container.piiGuard,
   previewSampler: container.previewSampler,
+  cache: container.cache,
+  embeddings: container.embeddings,
   registry: container.registry,
   readinessChecks: container.readinessChecks,
   isShuttingDown: () => shuttingDown,

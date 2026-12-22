@@ -33,6 +33,7 @@ import {
 } from '../../resilience/failover';
 import type { LatencyKind } from '../../routing/latency-stats';
 import type { PolicyStore } from '../../routing/policy-store';
+import type { RoutingPolicy } from '../../routing/routing-policy.model';
 import { planRoute, type ModelHealth, type RoutePlan } from '../../routing/router';
 import type { RoutingHeaders } from './chat.headers';
 
@@ -198,6 +199,11 @@ export class ChatService {
       // Provider time, not gateway overhead.
       ctx.timings.provider = (ctx.timings.provider ?? 0) + ms;
     }
+  }
+
+  /** The routing policy that applies to this team and route (the cache fingerprints it, §9.6). */
+  policyFor(teamId: string, route: string | undefined): RoutingPolicy {
+    return this.deps.policies.resolve(teamId, route);
   }
 
   /** A stream that failed after its first chunk still says something about the model's health. */

@@ -35,6 +35,7 @@ const PLATFORM: RoutingPolicy = {
   route: null,
   strategy: 'cheapest',
   timeoutMs: 60_000,
+  updatedAt: '2026-12-22T00:00:00.000Z',
   entries: [
     entry(0, 'gemini', 'gemini-3.1-flash-lite'),
     entry(1, 'groq', 'openai/gpt-oss-20b'),

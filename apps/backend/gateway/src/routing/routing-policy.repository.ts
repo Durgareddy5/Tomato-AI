@@ -7,6 +7,7 @@ interface Row {
   route: string | null;
   strategy: RoutingPolicy['strategy'];
   timeoutMs: number;
+  updatedAt: string;
   position: number | null;
   provider: string | null;
   model: string | null;
@@ -22,6 +23,8 @@ interface Row {
 export async function loadRoutingPolicies(db: Queryable): Promise<RoutingPolicy[]> {
   const { rows } = await db.query<Row>(
     `SELECT p.id, p.team_id AS "teamId", p.route, p.strategy, p.timeout_ms AS "timeoutMs",
+            -- Microseconds (text): a JS Date would round to milliseconds.
+            (extract(epoch FROM p.updated_at) * 1000000)::bigint::text AS "updatedAt",
             e.position, e.provider, e.model, e.role, e.weight
        FROM platform.routing_policies p
        LEFT JOIN platform.routing_policy_providers e ON e.policy_id = p.id
@@ -37,6 +40,7 @@ export async function loadRoutingPolicies(db: Queryable): Promise<RoutingPolicy[
         route: r.route,
         strategy: r.strategy,
         timeoutMs: r.timeoutMs,
+        updatedAt: r.updatedAt,
         entries: [],
       };
       byId.set(r.id, policy);

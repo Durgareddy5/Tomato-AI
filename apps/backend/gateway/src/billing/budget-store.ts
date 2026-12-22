@@ -209,6 +209,8 @@ export interface SettleInput {
   tokens: number;
   /** What was served and at what price; absent when nothing was. */
   charge?: UsageCharge;
+  /** The request's embedding call (§9), a second ledger row; included in microInr and tokens. */
+  embedding?: UsageCharge;
   /** The periods the request was admitted in. */
   periods: BudgetPeriods;
 }
@@ -249,6 +251,7 @@ export const settleEvent = (input: SettleInput, atMs: number): UsageEvent => ({
   microInr: input.microInr.toString(),
   tokens: input.tokens,
   ...(input.charge && { charge: input.charge }),
+  ...(input.embedding && { embedding: input.embedding }),
 });
 
 export const expireEvent = (teamId: string, requestId: string, atMs: number): UsageEvent => ({

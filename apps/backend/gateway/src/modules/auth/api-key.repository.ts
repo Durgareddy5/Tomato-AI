@@ -1,4 +1,11 @@
-import { DEFAULT_GUARDRAILS, type GuardrailPolicy, type PiiMode } from '@tomato/core';
+import {
+  DEFAULT_GUARDRAILS,
+  DEFAULT_TEAM_CACHE,
+  type CacheRule,
+  type GuardrailPolicy,
+  type PiiMode,
+  type TeamCachePolicy,
+} from '@tomato/core';
 import type { Pool } from 'pg';
 import { periodLimitFromRow, type PeriodLimit } from '../../billing/budget-limits';
 import type { ApiKeyRecord } from './auth.model';
@@ -26,6 +33,12 @@ interface Row {
   piiTtlSeconds: number | null;
   storePrompts: boolean | null;
   blockedTopics: string[];
+  cacheEnabled: boolean | null;
+  cacheThreshold: number | null;
+  cacheTtlSeconds: number | null;
+  /** team_policies.updated_at in microseconds since the epoch (text): the cache version. */
+  policyVersion: string | null;
+  cacheRules: CacheRule[];
 }
 
 /** Every column is NOT NULL, so one null means the whole row is missing. */
@@ -37,6 +50,21 @@ const guardrailsOf = (row: Row): GuardrailPolicy =>
         piiTtlSeconds: row.piiTtlSeconds,
         storePrompts: row.storePrompts,
         blockedTopics: row.blockedTopics,
+      };
+
+/** Without a policy row: the defaults, and no route is cached (rules need the row). */
+const cacheOf = (row: Row): TeamCachePolicy =>
+  row.cacheEnabled === null ||
+  row.cacheThreshold === null ||
+  row.cacheTtlSeconds === null ||
+  row.policyVersion === null
+    ? DEFAULT_TEAM_CACHE
+    : {
+        enabled: row.cacheEnabled,
+        defaultThreshold: row.cacheThreshold,
+        defaultTtlSeconds: row.cacheTtlSeconds,
+        version: row.policyVersion,
+        rules: row.cacheRules,
       };
 
 /** warnPct is NOT NULL in the table, so null here means "no budget row for this period". */
@@ -52,8 +80,8 @@ export class PgApiKeyRepository implements ApiKeyRepository {
   constructor(private readonly pool: Pool) {}
 
   /**
-   * The key, its team, the team's budgets and its guardrail policy in one
-   * query. platform.budgets has at most one row per (team, period) and
+   * The key, its team, the team's budgets, its guardrail policy and its
+   * cache policy (with the per-route rules as one JSON array) in one query. platform.budgets has at most one row per (team, period) and
    * team_policies one per team, so each LEFT JOIN adds at most one row; the
    * blocked topics come as one sorted array. Money and token limits come
    * back as text: exact, never a float.
@@ -79,7 +107,19 @@ export class PgApiKeyRepository implements ApiKeyRepository {
               ARRAY(SELECT b.topic
                       FROM platform.blocked_topics b
                      WHERE b.team_id = t.id
-                     ORDER BY b.topic) AS "blockedTopics"
+                     ORDER BY b.topic) AS "blockedTopics",
+              p.cache_enabled            AS "cacheEnabled",
+              p.default_cache_threshold  AS "cacheThreshold",
+              p.default_cache_ttl_s      AS "cacheTtlSeconds",
+              -- Microseconds, not a JS Date (milliseconds): two changes within
+              -- one millisecond must still be two versions.
+              (extract(epoch FROM p.updated_at) * 1000000)::bigint::text AS "policyVersion",
+              COALESCE((SELECT json_agg(json_build_object(
+                                 'route', r.route, 'scope', r.scope,
+                                 'threshold', r.threshold, 'ttlSeconds', r.ttl_s)
+                               ORDER BY r.route)
+                          FROM platform.cache_rules r
+                         WHERE r.team_id = t.id), '[]'::json) AS "cacheRules"
          FROM platform.api_keys k
          JOIN platform.teams t ON t.id = k.team_id
          LEFT JOIN platform.budgets d ON d.team_id = t.id AND d.period = 'daily'
@@ -103,6 +143,7 @@ export class PgApiKeyRepository implements ApiKeyRepository {
         monthly: limitOf(row.monthlyLimitInr, row.monthlyLimitTokens, row.monthlyWarnPct),
       },
       guardrails: guardrailsOf(row),
+      cache: cacheOf(row),
     };
   }
 }

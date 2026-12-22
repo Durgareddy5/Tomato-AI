@@ -1,6 +1,13 @@
-import { DEFAULT_GUARDRAILS, generateApiKey, hashApiKey, type UsageEvent } from '@tomato/core';
+import {
+  DEFAULT_GUARDRAILS,
+  DEFAULT_TEAM_CACHE,
+  generateApiKey,
+  hashApiKey,
+  type UsageEvent,
+} from '@tomato/core';
 import { createLogger, type Logger } from '@tomato/observability';
 import {
+  GEMINI_EMBEDDING_MODEL,
   InMemoryThoughtSignatureStore,
   ProviderRegistry,
   createMockLlmServer,
@@ -10,6 +17,10 @@ import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
 import { createApp } from '../app';
+import { MemoryCacheStore } from '../cache/cache-store';
+import { EmbeddingService } from '../cache/embedding-service';
+import { SemanticCache } from '../cache/semantic-cache';
+import type { FakeEmbedder } from './fake-embedder';
 import { Guardrails } from '../guardrails/guardrails';
 import { PiiGuard } from '../guardrails/pii/pii-guard';
 import { PiiCipher } from '../pii-vault/pii-cipher';
@@ -64,6 +75,7 @@ export class InMemoryApiKeyRepository implements ApiKeyRepository {
       rpm: 60,
       budgets: NO_BUDGETS,
       guardrails: DEFAULT_GUARDRAILS,
+      cache: DEFAULT_TEAM_CACHE,
       ...record,
     });
     return key;
@@ -82,6 +94,7 @@ export const MOCK_PLATFORM_POLICY: RoutingPolicy = {
   route: null,
   strategy: 'cheapest',
   timeoutMs: 10_000,
+  updatedAt: '2026-12-22T00:00:00.000Z',
   entries: [
     { position: 0, provider: 'mock', model: 'mock-fast', role: 'primary', weight: 100 },
     { position: 1, provider: 'mock', model: 'mock-quality', role: 'fallback', weight: 100 },
@@ -122,13 +135,18 @@ export async function createTestRouting(
     recordLatency: (spec, kind, ms) => latencySamples.push({ model: spec.id, kind, ms }),
     ...(logger && { logger }),
   });
+  // The embedding model is priced too: embeddings are charged (§7.3).
+  const pricing = await catalogPricingStore(
+    [...registry.catalog.list(), GEMINI_EMBEDDING_MODEL],
+    priceOverrides,
+  );
   const chatService = new ChatService({
     registry,
     policies,
     health,
     executor,
     latencyP50: () => undefined,
-    pricing: await catalogPricingStore(registry.catalog.list(), priceOverrides),
+    pricing,
     caps: new OutputCaps({ defaultCap: 4096, byModel: {} }, registry.catalog.models),
   });
   const budgetStore = new InMemoryBudgetStore();
@@ -136,6 +154,7 @@ export async function createTestRouting(
   const routingHeaders: RoutingHeaderOptions = { chaosEnabled: true, chaosProviders: ['mock'] };
   return {
     policies,
+    pricing,
     chatService,
     budgetStore,
     routingHeaders,
@@ -157,6 +176,11 @@ export async function startTestGateway(
     gatewayReplicas?: number;
     /** Default: every trace keeps its previews, so tests can see them. */
     previewSampler?: PreviewSampler;
+    /** Embeddings (topic check, semantic cache layer) from this fake; none = off. */
+    embedder?: FakeEmbedder;
+    embeddingTimeoutMs?: number;
+    /** The semantic cache over an in-memory store; none = no cache. */
+    cache?: { readTimeoutMs?: number };
   } = {},
 ) {
   const mock = createMockLlmServer({ firstTokenMs: 5, tokenDelayMs: 1, tokens: 12 });
@@ -192,6 +216,23 @@ export async function startTestGateway(
   };
   const traces = new CollectingTraceSink();
   const guard = createTestGuardrails(logger);
+  const embeddings = options.embedder
+    ? new EmbeddingService({
+        embedder: options.embedder,
+        redis: undefined,
+        pricing: routing.pricing,
+        timeoutMs: options.embeddingTimeoutMs ?? 1_000,
+        logger,
+      })
+    : undefined;
+  const cacheStore = new MemoryCacheStore();
+  const cache = options.cache
+    ? new SemanticCache({
+        store: cacheStore,
+        logger,
+        readTimeoutMs: options.cache.readTimeoutMs ?? 250,
+      })
+    : undefined;
   const app = createApp({
     guardrails: guard.guardrails,
     piiGuard: guard.piiGuard,
@@ -207,6 +248,8 @@ export async function startTestGateway(
       ledgerDirect.events.push(event);
     },
     routingHeaders: routing.routingHeaders,
+    ...(cache && { cache }),
+    ...(embeddings && { embeddings }),
     registry,
     readinessChecks: { fake: async () => {} },
   });
@@ -226,6 +269,9 @@ export async function startTestGateway(
     /** The in-memory PII vault (entries, and `failing` to simulate Redis down). */
     piiVault: guard.vault,
     health: routing.health,
+    /** The cache's entries (when `cache` is on); `failing` simulates Redis/Postgres down. */
+    cacheStore,
+    embeddings,
     latencySamples: routing.latencySamples,
     resetResilience: routing.resetResilience,
     /**

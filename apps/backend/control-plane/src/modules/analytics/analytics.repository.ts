@@ -57,6 +57,7 @@ const ROLLUP_SUMS = `
   sum(r.usage_estimated) AS usage_estimated,
   sum(r.prompt_tokens) AS prompt_tokens, sum(r.completion_tokens) AS completion_tokens,
   sum(r.latency_sum_ms) AS latency_sum_ms,
+  sum(r.cache_hits) AS cache_hits, sum(r.cache_misses) AS cache_misses,
   obs.sum_counts(r.latency_hist) AS latency_hist,
   obs.sum_counts(r.ttft_hist) AS ttft_hist,
   obs.sum_counts(r.overhead_hist) AS overhead_hist`;

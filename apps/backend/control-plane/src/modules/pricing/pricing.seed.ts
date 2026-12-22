@@ -32,9 +32,13 @@ const samePrice = (a: string | null, b: string | null) =>
  * - Versions no longer in the catalog stay: they are history.
  * Run it inside a transaction (the caller's), so it is all or nothing.
  */
+/** Anything with a list price: a chat model (ModelSpec) or the embedding model. */
+export type PricedModel = Pick<ModelSpec, 'provider' | 'id' | 'pricing'>;
+
 export async function seedPricingFromCatalog(
   db: Queryable,
-  catalog: readonly ModelSpec[],
+  /** Chat models and the embedding model alike: only who, which and the prices are read. */
+  catalog: readonly PricedModel[],
   fx: UsdInrRate,
 ): Promise<SeedReport> {
   const report: SeedReport = { inserted: [], closed: [], unchanged: 0 };

@@ -55,6 +55,7 @@ export class AuthService {
       rpm: record.rpm,
       budgets: record.budgets,
       guardrails: record.guardrails,
+      cache: record.cache,
     };
   }
 

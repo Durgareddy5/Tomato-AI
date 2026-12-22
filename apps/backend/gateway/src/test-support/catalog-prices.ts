@@ -11,7 +11,10 @@ export const TEST_USD_INR_RATE = '92.3532';
  * date (00:00 UTC), like pricing.seed.ts does. Ids are stable UUIDs, like
  * the real ones: see testPriceId.
  */
-export function catalogPriceVersions(models: readonly ModelSpec[]): PriceVersion[] {
+/** A chat model, or the embedding model: anything with catalog prices. */
+type PricedModel = Pick<ModelSpec, 'provider' | 'id' | 'pricing'>;
+
+export function catalogPriceVersions(models: readonly PricedModel[]): PriceVersion[] {
   return models.flatMap((m) => {
     const starts = m.pricing.prices.map((p) =>
       p.effectiveFrom === null ? null : Date.parse(`${p.effectiveFrom}T00:00:00Z`),
@@ -40,7 +43,7 @@ export const testPriceId = (provider: string, model: string, i: number) =>
 export type PriceOverrides = Record<string, { inputPer1M: string; outputPer1M: string }>;
 
 export async function catalogPricingStore(
-  models: readonly ModelSpec[],
+  models: readonly PricedModel[],
   overrides: PriceOverrides = {},
 ): Promise<PricingStore> {
   const versions = catalogPriceVersions(models).map((v) => {

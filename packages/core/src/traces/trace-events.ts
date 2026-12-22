@@ -17,7 +17,7 @@ import { PII_MODES, PII_TYPES } from '../guardrails/guardrail-policy';
  * Prompt and response text appear only as short previews, taken from what
  * went upstream (PII tokenized or masked), sampled, and only for teams
  * with store_prompts (§10.1, §10.5). Later phases add optional fields
- * (cache, prompt); `v` changes only for a breaking change.
+ * (prompt); `v` changes only for a breaking change.
  */
 export const TRACE_STREAM = 'traces';
 export const TRACE_EVENT_FIELD = 'e';
@@ -99,6 +99,38 @@ export const REPAIR_OUTCOMES = [
   'not_possible',
 ] as const;
 
+/** Cosine similarity: -1..1 (Postgres `real`). */
+const similarity = z.number().min(-1).max(1);
+
+export const TOPIC_CHECKS = ['semantic', 'phrase_only'] as const;
+
+/**
+ * The semantic cache (§9.7). decision: hit; miss (cacheable, nothing
+ * matched); bypass (not cacheable: `reason` says why). layer: which lookup
+ * hit. semantic: what happened to the similarity search. write: after a
+ * miss, whether the answer was stored (`writeReason` says why not).
+ */
+export const CACHE_DECISIONS = ['hit', 'miss', 'bypass'] as const;
+export const CACHE_LAYERS = ['exact', 'semantic'] as const;
+export const CACHE_SEMANTIC_OUTCOMES = [
+  'searched', // compared against the fingerprint's entries
+  'short_query', // fewer than 4 words: exact match only (§9.4)
+  'embed_unavailable', // the embedding call failed, timed out or is switched off
+  'budget', // the team's budget cannot cover the embedding call
+  'store_unavailable', // the database could not be read in time
+] as const;
+export const CACHE_WRITES = ['stored', 'rejected'] as const;
+
+export const traceCacheSchema = z.object({
+  decision: z.enum(CACHE_DECISIONS),
+  reason: z.string().min(1).max(64).optional(),
+  layer: z.enum(CACHE_LAYERS).optional(),
+  similarity: similarity.optional(),
+  semantic: z.enum(CACHE_SEMANTIC_OUTCOMES).optional(),
+  write: z.enum(CACHE_WRITES).optional(),
+  writeReason: z.string().min(1).max(64).optional(),
+});
+
 export const traceGuardrailsSchema = z.object({
   piiMode: z.enum(PII_MODES).optional(),
   /** Kinds of PII found in the request (never the values). */
@@ -112,6 +144,14 @@ export const traceGuardrailsSchema = z.object({
     .partialRecord(z.enum(PII_TYPES), z.number().int().min(1).max(2_147_483_647))
     .optional(),
   blockedTopic: z.string().min(1).max(200).optional(),
+  /**
+   * The embedding side of the topic check (§8.3), for teams with topics:
+   * semantic = it ran; phrase_only = the embedding was unavailable, so only
+   * phrases were checked.
+   */
+  topicCheck: z.enum(TOPIC_CHECKS).optional(),
+  /** The highest similarity to any blocked topic (whether it blocked or not). */
+  topicSimilarity: similarity.optional(),
   schemaResult: z.enum(SCHEMA_RESULTS).optional(),
   repair: z.enum(REPAIR_OUTCOMES).optional(),
 });
@@ -206,8 +246,14 @@ export const traceEventSchema = z.object({
   /** Per-stage durations (auth, admit, routing, …). */
   timings: z.record(z.string().min(1).max(64), ms),
 
-  // Guardrails (§8) and sampled previews (§10.5).
+  // Guardrails (§8), the cache (§9) and sampled previews (§10.5).
   guardrails: traceGuardrailsSchema.optional(),
+  cache: traceCacheSchema.optional(),
+  /**
+   * The request's embedding call (cache and topic check share one), charged
+   * as its own ledger row of kind `embedding` (§7.3). Not part of `usage`.
+   */
+  embedding: z.object({ tokens: count, costInr: decimal }).optional(),
   /** Up to TRACE_PREVIEW_CHARS code points each (a code point is at most 2 UTF-16 units). */
   previews: z
     .object({
@@ -226,6 +272,9 @@ export const traceEventSchema = z.object({
 export type TraceEvent = z.infer<typeof traceEventSchema>;
 export type TraceAttempt = z.infer<typeof traceAttemptSchema>;
 export type TraceGuardrails = z.infer<typeof traceGuardrailsSchema>;
+export type TraceCache = z.infer<typeof traceCacheSchema>;
+export type CacheDecision = (typeof CACHE_DECISIONS)[number];
+export type CacheSemanticOutcome = (typeof CACHE_SEMANTIC_OUTCOMES)[number];
 export type SchemaResult = (typeof SCHEMA_RESULTS)[number];
 export type RepairOutcome = (typeof REPAIR_OUTCOMES)[number];
 

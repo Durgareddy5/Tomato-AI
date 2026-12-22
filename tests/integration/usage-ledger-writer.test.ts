@@ -151,6 +151,38 @@ describe.skipIf(!hasInfra)('usage ledger writer (real Postgres)', () => {
     });
   });
 
+  it('an embedding is its own ledger row (kind embedding), once, even without a chat charge', async () => {
+    await inRollback(async (c) => {
+      const pricingId = await insertPrice(c);
+      const embedding: UsageCharge = {
+        ...charge(pricingId),
+        provider: 'gemini',
+        model: 'gemini-embedding-2',
+        promptTokens: 20,
+        completionTokens: 0,
+        reasoningTokens: 0,
+        costUsd: '0.000004000000',
+        costInr: '0.0003694128000000',
+      };
+      // a served miss: the chat charge and the embedding
+      type Settle = Extract<UsageEvent, { type: 'settle' }>;
+      const withEmbedding = (e: UsageEvent): Settle => ({ ...(e as Settle), embedding });
+      const served = ids();
+      const both = withEmbedding(settle(served, charge(pricingId)));
+      await writeAll(c, [reserve(served, '600000', 4352, T0 + 5), both, both]);
+      const rows = await ledger(c, served.requestId);
+      expect(rows.map((r) => [r.kind, r.model, r.prompt_tokens, r.cost_inr]).sort()).toEqual([
+        ['charge', 'openai/gpt-oss-20b', 81, '0.0026680839480000'],
+        ['embedding', 'gemini-embedding-2', 20, '0.0003694128000000'],
+      ]);
+
+      // a cache hit: no reservation, no chat charge, only the embedding
+      const hit = ids();
+      await writeAll(c, [withEmbedding(settle(hit, undefined, false))]);
+      expect((await ledger(c, hit.requestId)).map((r) => r.kind)).toEqual(['embedding']);
+    });
+  });
+
   it('redelivery changes nothing: every event written twice still gives one charge', async () => {
     await inRollback(async (c) => {
       const pricingId = await insertPrice(c);

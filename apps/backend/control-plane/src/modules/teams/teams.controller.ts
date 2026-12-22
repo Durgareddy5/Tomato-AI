@@ -2,8 +2,13 @@ import { Errors, parseRequest } from '@tomato/core';
 import type { Request, Response } from 'express';
 import type { ApiKeysService } from '../api-keys/api-keys.service';
 import { toApiKeyDto } from '../api-keys/api-keys.dto';
-import { updateGuardrailsBody } from '../policies/policies.validator';
-import { toGuardrailsDto, type TeamsService } from './teams.service';
+import {
+  cacheRouteParam,
+  putCacheRuleBody,
+  updateCacheBody,
+  updateGuardrailsBody,
+} from '../policies/policies.validator';
+import { toCacheDto, toGuardrailsDto, type TeamsService } from './teams.service';
 import { toBudgetDto } from '../budgets/budgets.dto';
 import { toTeamDto } from './teams.dto';
 import { createKeyBody, createTeamBody, updateTeamBody, uuidParam } from './teams.validator';
@@ -65,6 +70,51 @@ export class TeamsController {
     res.json(toGuardrailsDto(updated));
   };
 
+  getCache = async (req: Request, res: Response) => {
+    res.json(toCacheDto(await this.teams.getCache(idOf(req))));
+  };
+
+  updateCache = async (req: Request, res: Response) => {
+    const id = idOf(req);
+    const body = parseRequest(updateCacheBody, req.body ?? {});
+    const updated = await this.teams.updateCache(
+      id,
+      {
+        ...(body.enabled !== undefined && { enabled: body.enabled }),
+        ...(body.threshold !== undefined && { defaultThreshold: body.threshold }),
+        ...(body.ttl_s !== undefined && { defaultTtlSeconds: body.ttl_s }),
+      },
+      actorOf(req),
+    );
+    res.json(toCacheDto(updated));
+  };
+
+  putCacheRule = async (req: Request, res: Response) => {
+    const id = idOf(req);
+    const route = routeOf(req);
+    const body = parseRequest(putCacheRuleBody, req.body ?? {});
+    const updated = await this.teams.putCacheRule(
+      id,
+      {
+        route,
+        scope: body.scope,
+        threshold: body.threshold ?? null,
+        ttlSeconds: body.ttl_s ?? null,
+      },
+      actorOf(req),
+    );
+    res.json(toCacheDto(updated));
+  };
+
+  deleteCacheRule = async (req: Request, res: Response) => {
+    const id = idOf(req);
+    res.json(toCacheDto(await this.teams.deleteCacheRule(id, routeOf(req), actorOf(req))));
+  };
+
+  purgeCache = async (req: Request, res: Response) => {
+    res.json(await this.teams.purgeCache(idOf(req), actorOf(req)));
+  };
+
   createKey = async (req: Request, res: Response) => {
     const body = parseRequest(createKeyBody, req.body ?? {});
     const issued = await this.apiKeys.issue(idOf(req), body, actorOf(req));
@@ -80,6 +130,13 @@ function idOf(req: Request): string {
   const parsed = uuidParam.safeParse(req.params);
   if (!parsed.success) throw Errors.notFound();
   return parsed.data.id;
+}
+
+/** A route outside the pattern can have no rule: 404, like an invalid id. */
+function routeOf(req: Request): string {
+  const parsed = cacheRouteParam.safeParse({ route: req.params['route'] });
+  if (!parsed.success) throw Errors.notFound();
+  return parsed.data.route;
 }
 
 function actorOf(req: Request): string {

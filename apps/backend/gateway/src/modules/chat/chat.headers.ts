@@ -1,4 +1,4 @@
-import { Errors } from '@tomato/core';
+import { Errors, ROUTE_NAME_PATTERN } from '@tomato/core';
 import type { ProviderName } from '@tomato/providers';
 import type { Request } from 'express';
 import { NO_CHAOS, parseChaosHeader, type ChaosSpec } from '../../resilience/chaos';
@@ -18,12 +18,9 @@ export interface RoutingHeaderOptions {
   chaosProviders: readonly ProviderName[];
 }
 
-/** Same characters a route name may have in the admin UI; also keeps logs clean. */
-const ROUTE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-
 export function parseRoutingHeaders(req: Request, options: RoutingHeaderOptions): RoutingHeaders {
   const rawRoute = req.get('x-tomato-route')?.trim();
-  if (rawRoute !== undefined && rawRoute !== '' && !ROUTE_PATTERN.test(rawRoute)) {
+  if (rawRoute !== undefined && rawRoute !== '' && !ROUTE_NAME_PATTERN.test(rawRoute)) {
     throw Errors.invalidRequest(
       'X-Tomato-Route must be 1-64 characters: letters, digits, ".", "_" or "-".',
       'X-Tomato-Route',

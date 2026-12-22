@@ -119,6 +119,17 @@ const TRACE_COLUMNS: ReadonlyArray<readonly [string, (e: TraceEvent) => unknown]
   ['repair_used', (e) => repairUsed(e)],
   ['prompt_preview', (e) => e.previews?.prompt ?? null],
   ['response_preview', (e) => e.previews?.response ?? null],
+  ['cache_decision', (e) => e.cache?.decision ?? null],
+  ['cache_reason', (e) => e.cache?.reason ?? null],
+  ['cache_layer', (e) => e.cache?.layer ?? null],
+  ['cache_similarity', (e) => e.cache?.similarity ?? null],
+  ['cache_semantic', (e) => e.cache?.semantic ?? null],
+  ['cache_write', (e) => e.cache?.write ?? null],
+  ['cache_write_reason', (e) => e.cache?.writeReason ?? null],
+  ['topic_check', (e) => e.guardrails?.topicCheck ?? null],
+  ['topic_similarity', (e) => e.guardrails?.topicSimilarity ?? null],
+  ['embedding_tokens', (e) => e.embedding?.tokens ?? null],
+  ['embedding_cost_inr', (e) => e.embedding?.costInr ?? null],
 ];
 
 const restoredTotal = (e: TraceEvent): number =>
@@ -210,12 +221,15 @@ export interface RollupDelta {
   usageEstimated: number;
   promptTokens: number;
   completionTokens: number;
-  /** Exact ₹ at INR_COST_SCALE (16) decimals. */
+  /** Exact ₹ at INR_COST_SCALE (16) decimals: the request's charge plus its embedding. */
   costUnits: bigint;
   latencySumMs: number;
   latencyHist: number[];
   ttftHist: number[];
   overheadHist: number[];
+  /** Cacheable requests (§9.7): hit rate = hits / (hits + misses). Bypasses are not counted. */
+  cacheHits: number;
+  cacheMisses: number;
 }
 
 /**
@@ -284,6 +298,8 @@ export function buildRollups(events: readonly TraceEvent[]): RollupDelta[] {
         latencyHist: emptyHistogram(),
         ttftHist: emptyHistogram(),
         overheadHist: emptyHistogram(),
+        cacheHits: 0,
+        cacheMisses: 0,
       };
       byKey.set(key, d);
     }
@@ -300,6 +316,10 @@ export function buildRollups(events: readonly TraceEvent[]): RollupDelta[] {
       // The schema allows at most 16 decimals, so this never rounds (or throws).
       if (e.usage.costInr) d.costUnits += parseDecimal(e.usage.costInr, INR_COST_SCALE);
     }
+    // The embedding is its own ledger row: added here so the rollup's ₹ matches the ledger.
+    if (e.embedding) d.costUnits += parseDecimal(e.embedding.costInr, INR_COST_SCALE);
+    if (e.cache?.decision === 'hit') d.cacheHits += 1;
+    if (e.cache?.decision === 'miss') d.cacheMisses += 1;
     if (e.status === 'success') {
       d.successes += 1;
       d.latencySumMs += e.latencyMs;
@@ -333,6 +353,8 @@ export const ROLLUP_COLUMN_NAMES = [
   'latency_hist',
   'ttft_hist',
   'overhead_hist',
+  'cache_hits',
+  'cache_misses',
 ];
 export const rollupRow = (d: RollupDelta): unknown[] => [
   d.minute,
@@ -356,4 +378,6 @@ export const rollupRow = (d: RollupDelta): unknown[] => [
   d.latencyHist,
   d.ttftHist,
   d.overheadHist,
+  d.cacheHits,
+  d.cacheMisses,
 ];

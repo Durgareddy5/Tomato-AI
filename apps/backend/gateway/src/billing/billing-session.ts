@@ -65,6 +65,8 @@ export interface BillingOutcome {
   costInr?: string;
   /** Provider usage was missing: tokens are an o200k estimate. */
   estimated?: boolean;
+  /** The request's embedding call(s), a separate ledger row (kind `embedding`). */
+  embedding?: { tokens: number; costInr: string; estimated: boolean };
 }
 
 /**
@@ -106,6 +108,15 @@ export class BillingSession {
   private servedWith: { spec: ModelSpec; version: PriceVersion; request: ChatRequest } | undefined;
   /** For streams: the text sent so far (estimate input if usage never arrives). */
   completionText: (() => string) | undefined;
+  /** Embedding calls of this request (§9): tokens summed, charged at one price. */
+  private embedded:
+    | {
+        tokens: number;
+        estimated: boolean;
+        version: PriceVersion;
+        model: { provider: string; id: string };
+      }
+    | undefined;
 
   private handlerFinished = false;
   private responseFinished = false;
@@ -172,6 +183,26 @@ export class BillingSession {
     this.servedWith = { spec, version, request };
   }
 
+  /**
+   * An embedding call was made for this request (cache or topic check).
+   * Charged at settle as its own ledger row; not reserved beforehand (the
+   * caller checks the headroom first; an embedding costs a few paise at most).
+   */
+  embeddingUsed(
+    model: { provider: string; id: string },
+    version: PriceVersion,
+    tokens: number,
+    estimated: boolean,
+  ): void {
+    const prev = this.embedded;
+    this.embedded = {
+      model,
+      version: prev?.version ?? version,
+      tokens: (prev?.tokens ?? 0) + tokens,
+      estimated: (prev?.estimated ?? false) || estimated,
+    };
+  }
+
   /** Called once the route handler has returned or thrown. */
   handlerDone(): void {
     this.handlerFinished = true;
@@ -213,8 +244,21 @@ export class BillingSession {
 
   private async settle(): Promise<void> {
     const charge = this.servedWith ? await this.charge(this.servedWith) : undefined;
+    const embedding = this.embedded ? embeddingCharge(this.embedded) : undefined;
+    if (embedding) {
+      this.outcome.billing = {
+        ...this.outcome.billing,
+        status: 'settled',
+        embedding: {
+          tokens: embedding.tokens.promptTokens,
+          costInr: embedding.ledger.costInr,
+          estimated: embedding.ledger.estimated,
+        },
+      };
+    }
     if (charge) {
       this.outcome.billing = {
+        ...this.outcome.billing,
         status: 'settled',
         pricingId: charge.ledger.pricingId,
         ...charge.tokens,
@@ -224,7 +268,7 @@ export class BillingSession {
         estimated: charge.ledger.estimated,
       };
     }
-    if (!charge && !this.heldInStore) {
+    if (!charge && !embedding && !this.heldInStore) {
       this.outcome.billing = { status: 'nothing' };
       return;
     }
@@ -232,9 +276,12 @@ export class BillingSession {
       ...this.ids,
       requestAtMs: this.admission.admittedAtMs,
       reserved: this.heldInStore,
-      microInr: charge?.microInr ?? 0n,
-      tokens: charge ? charge.tokens.promptTokens + charge.tokens.completionTokens : 0,
+      microInr: (charge?.microInr ?? 0n) + (embedding?.microInr ?? 0n),
+      tokens:
+        (charge ? charge.tokens.promptTokens + charge.tokens.completionTokens : 0) +
+        (embedding?.tokens.promptTokens ?? 0),
       ...(charge && { charge: charge.ledger }),
+      ...(embedding && { embedding: embedding.ledger }),
       periods: this.admission.periods,
     };
     let fresh: boolean;
@@ -242,7 +289,7 @@ export class BillingSession {
       fresh = await this.store.settle(input);
     } catch (error) {
       // Nothing was charged: there is nothing to record (the reservation expires by itself).
-      if (!charge || !this.ledgerFallback) throw error;
+      if ((!charge && !embedding) || !this.ledgerFallback) throw error;
       await this.ledgerFallback(settleEvent(input, this.now()));
       this.outcome.billing = { ...this.outcome.billing, status: 'ledger_direct' };
       this.logger.warn(
@@ -251,7 +298,7 @@ export class BillingSession {
       );
       return;
     }
-    const status = !fresh ? 'already_settled' : charge ? 'settled' : 'released';
+    const status = !fresh ? 'already_settled' : charge || embedding ? 'settled' : 'released';
     this.outcome.billing = { ...this.outcome.billing, status };
   }
 
@@ -280,6 +327,29 @@ export class BillingSession {
       },
     };
   }
+}
+
+/** The embedding row: input tokens only, at the embedding model's price. */
+function embeddingCharge(e: NonNullable<BillingSession['embedded']>): Charge {
+  const tokens = { promptTokens: e.tokens, cachedPromptTokens: 0, completionTokens: 0 };
+  const cost = costOf(e.version.price, tokens);
+  return {
+    tokens,
+    microInr: toMicroInr(cost.inrUnits),
+    ledger: {
+      provider: e.model.provider,
+      model: e.model.id,
+      pricingId: e.version.id,
+      usdInrRate: e.version.price.usdInrRate,
+      promptTokens: e.tokens,
+      cachedTokens: 0,
+      completionTokens: 0,
+      reasoningTokens: 0,
+      costUsd: cost.usd,
+      costInr: cost.inr,
+      estimated: e.estimated,
+    },
+  };
 }
 
 /** A subset of the completion (§7.3): reported for the record, never billed twice. */

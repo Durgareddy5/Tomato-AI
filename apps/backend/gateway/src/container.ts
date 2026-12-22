@@ -1,10 +1,14 @@
 import { createPgPool, createRedis, writeUsageEvent } from '@tomato/db';
 import type { Logger } from '@tomato/observability';
 import {
+  GeminiEmbedder,
   ProviderRegistry,
   RedisThoughtSignatureStore,
   configuredRealProviders,
 } from '@tomato/providers';
+import { RedisPgCacheStore } from './cache/cache-store';
+import { EmbeddingService } from './cache/embedding-service';
+import { SemanticCache } from './cache/semantic-cache';
 import { ConfigSubscriber } from './config/config-subscriber';
 import type { GatewayEnv } from './config/env';
 import { PgApiKeyRepository } from './modules/auth/api-key.repository';
@@ -42,6 +46,15 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
     logger,
   });
   const redis = createRedis({ url: env.REDIS_URL, name: 'gateway', failFast: true, logger });
+  // The semantic cache's own pool (§9): its reads are bounded by
+  // CACHE_READ_TIMEOUT_MS and must never queue behind, or starve, auth lookups.
+  const cachePg = createPgPool({
+    connectionString: env.DATABASE_URL,
+    applicationName: 'gateway-cache',
+    max: 10,
+    statementTimeoutMs: 2_000,
+    logger,
+  });
 
   const registry = new ProviderRegistry({
     groqApiKey: env.GROQ_API_KEY,
@@ -110,7 +123,23 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
     cipher,
     logger,
   );
-  const guardrails = new Guardrails(piiGuard);
+  // Embeddings (Gemini) for the cache and the topic check; off without a key.
+  const embedder = env.GEMINI_API_KEY
+    ? new GeminiEmbedder({ apiKey: env.GEMINI_API_KEY })
+    : undefined;
+  const embeddings = new EmbeddingService({
+    embedder,
+    redis,
+    pricing,
+    timeoutMs: env.EMBEDDING_TIMEOUT_MS,
+    logger,
+  });
+  const guardrails = new Guardrails(piiGuard, { topicThreshold: env.TOPIC_SIMILARITY_THRESHOLD });
+  const cache = new SemanticCache({
+    store: new RedisPgCacheStore(redis, cachePg),
+    logger,
+    readTimeoutMs: env.CACHE_READ_TIMEOUT_MS,
+  });
   const previewSampler = new PreviewSampler({
     p95: (model, kind) => latency.p95(model, kind),
     rate: env.TRACE_PREVIEW_SAMPLE_RATE,
@@ -134,10 +163,16 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
     guardrails,
     piiGuard,
     previewSampler,
+    cache,
+    embeddings,
     /** Loads what must be in memory before the first request. */
     async start() {
       await policies.init();
-      await pricing.init(registry.catalog.list(), Date.now());
+      // The embedding model is charged too, so it needs a price like the chat models.
+      await pricing.init(
+        [...registry.catalog.list(), ...(embedder ? [embedder.model] : [])],
+        Date.now(),
+      );
       latency.start();
       // Subscribe before serving traffic, so no revocation can be missed in between.
       await configSubscriber.start();
@@ -155,7 +190,8 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
       await configSubscriber.close();
       await registry.close();
       await traces.close(); // sends any buffered traces while Redis is still open
-      await Promise.allSettled([pg.end(), redis.quit()]);
+      await embedder?.close();
+      await Promise.allSettled([pg.end(), cachePg.end(), redis.quit()]);
     },
   };
 }

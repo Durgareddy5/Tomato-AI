@@ -8,3 +8,4 @@ export * from './http/openai-compatible';
 export * from './adapters/adapters';
 export * from './mock-server/mock-llm-server';
 export * from './registry';
+export * from './embeddings/embedder';

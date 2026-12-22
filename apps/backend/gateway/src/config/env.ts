@@ -27,6 +27,16 @@ export const gatewayEnvSchema = baseEnvSchema
       ),
     /** Share of ordinary successful requests whose trace keeps previews (§10.5). */
     TRACE_PREVIEW_SAMPLE_RATE: z.coerce.number().min(0).max(1).default(0.1),
+    /**
+     * Longest wait for one embedding call (§9.2): measured 450-700 ms from
+     * India to Gemini. Slower = no embedding: the cache uses exact matches
+     * only and the topic check phrases only, for that request.
+     */
+    EMBEDDING_TIMEOUT_MS: z.coerce.number().int().min(50).max(10_000).default(1000),
+    /** Longest wait for the cache's Redis and Postgres reads; slower = a miss. */
+    CACHE_READ_TIMEOUT_MS: z.coerce.number().int().min(10).max(5_000).default(250),
+    /** Similarity to a blocked topic that blocks a request (§8.3). */
+    TOPIC_SIMILARITY_THRESHOLD: z.coerce.number().min(0.5).max(1).default(0.8),
     ENABLE_MOCK_PROVIDER: envFlag(false),
     MOCK_LLM_URL: z.url().default('http://127.0.0.1:8090/v1'),
     /** Honour X-Tomato-Chaos (§6.7). Off unless set; the evaluation deployment sets it. */

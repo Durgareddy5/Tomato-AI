@@ -22,6 +22,11 @@ export interface RoutingPolicy {
   strategy: RoutingStrategy;
   /** Total deadline for all attempts of one request (§6.4). */
   timeoutMs: number;
+  /**
+   * The row's updated_at, in microseconds since the epoch: part of cache
+   * fingerprints, so a policy change invalidates (§9.6).
+   */
+  updatedAt: string;
   /** Sorted by position. */
   entries: PolicyEntry[];
 }

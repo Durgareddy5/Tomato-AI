@@ -8,6 +8,7 @@ const policy = (id: string, teamId: string | null, route: string | null): Routin
   route,
   strategy: 'cheapest',
   timeoutMs: 60_000,
+  updatedAt: '2026-12-22T00:00:00.000Z',
   entries: [],
 });
 

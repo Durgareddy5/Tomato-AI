@@ -51,7 +51,7 @@ eval-runner ──► gateway (evals are traced and costed like real traffic)
 | Team management | `modules/teams` | §2, §13 |
 | API key management (hashed, shown once, revocable) | `modules/api-keys` | §13 |
 | Budget management (₹ and tokens per period) | `modules/budgets` | §7 |
-| Routing policy management (strategy, allowed models, `cache_scope`, `pii_mode`) | `modules/policies` | §6.1, §8.2, §9.1 |
+| Policy management (routing strategy and models, `pii_mode`, blocked topics, cache rules) | `modules/policies`, `modules/teams` | §6.1, §8.2, §9.1 |
 | Prompt registry (immutable versions, labels, promotions) | `modules/prompts` | §11.1 |
 | Eval datasets and runs API | `modules/evals` | §11.2 |
 | Traces and analytics API | `modules/traces`, `modules/analytics` | §10 |
@@ -66,7 +66,7 @@ eval-runner ──► gateway (evals are traced and costed like real traffic)
 | Rate limiting, budgets | `limits/` (Redis Lua sliding window, budget counters) | §7 |
 | Prompt rendering | `pipeline/` (5b) | §11.1 |
 | PII redaction (reversible) | `pipeline/guardrails-in.stage.ts`, `pii-vault/` | §8 |
-| Semantic cache | `cache/` (Redis exact + pgvector semantic) | §9 |
+| Semantic cache, embeddings | `cache/` (Redis exact + pgvector semantic; the embedding service shared with the topic check) | §8.3, §9 |
 | Intelligent routing | `routing/` (strategies, eligibility) | §6.1–6.2 |
 | Provider adapters | `packages/providers` (Gemini, Groq, mock) | §3 |
 | Streaming and tool calls | `streaming/` | §5.1 |
@@ -175,8 +175,8 @@ A module gets a `dto` file only when it returns API output (e.g. gateway `auth` 
 | 4 | admission | **One** Redis Lua call: the key's sliding-window RPM, release of expired reservations, and the team's budget counters (§7.1–7.2). If Redis is down: per-process RPM, and **503** for teams with a budget (fail closed) | 429 `rate_limit_exceeded` + `Retry-After`; 503 `budget_unavailable` |
 | 5 | budget plan | In memory, after routing (stage 8): which candidates the team can afford, at which output cap. The reservation itself is made per attempt, in stage 9 (§7.2) | 429 `budget_exceeded` (no provider is called) |
 | 5b | prompt render | If the request names a prompt (`name@label` + variables), resolve it from in-memory config, validate the variables, render, apply the version's `config` (§11.1) | 400 `invalid_prompt_variables` / 404 `prompt_not_found` |
-| 6 | guardrails IN | **Blocked topics** first (§8.3), then **PII tokenization** (§8.2): a blocked request never writes to the vault. The policy comes with the cached key record (stage 3) | 400 `content_policy_violation` |
-| 7 | semantic cache | Only on routes with `cache_scope` ≠ `none` and no personalization signals: exact hash (Redis), then embedding search (pgvector), with guards (§9) | n/a (hit → stage 10) |
+| 6 | guardrails IN | **Blocked topics** first (§8.3: phrases, then meaning, by embedding, for teams that have topics), then **PII tokenization** (§8.2): a blocked request never writes to the vault. The policy comes with the cached key record (stage 3) | 400 `content_policy_violation` |
+| 7 | semantic cache | Only on routes a cache rule opts in, for requests with no personalization signals: exact key (Redis), then the question's embedding (shared with stage 6) and an exact cosine search in Postgres (pgvector), with guards (§9). Every failure is a miss, never an error | n/a (hit → answered from the cache: no router, no provider, no reservation) |
 | 8 | router | Pure function (§6.1–6.2): an explicit catalog model goes first, `auto` or an unknown model resolves by policy; drops ineligible, breaker-OPEN and 429-cooling-down models; ranks by strategy | 400 `no_capable_model` when no model supports the request |
 | 9 | provider call | Failover loop over the candidates (§6.3–6.5). Per attempt: chaos (§6.7), then the **budget reservation** for that model (Lua), then the call | 502 `all_providers_failed`; 429 `providers_rate_limited` + `Retry-After` when every candidate is rate limited by its provider (§6.3); 429 `budget_exceeded` if no reservation fits |
 | 10 | guardrails OUT | **PII restore** for the calling team (§8.2; streams through a look-ahead buffer), then JSON-schema validation + exactly 1 repair (non-stream; a stream is flagged, §8.4) | n/a |
@@ -226,7 +226,7 @@ The gateway sits between the application and the provider, so it must pass token
 
 ### 5.2 Hot-path performance budget (overhead p95 < 50 ms)
 
-**Rule: no unnecessary database calls on the hot path.** For a request with no cache: **zero Postgres calls and two Redis round trips** (admission, model health), plus **one per attempt** for a team with a budget (its reservation), plus **one vault write only when the request contains PII**; about 2–5 ms of overhead.
+**Rule: no unnecessary database calls on the hot path.** For a request on a route without caching: **zero Postgres calls and two Redis round trips** (admission, model health), plus **one per attempt** for a team with a budget (its reservation), plus **one vault write only when the request contains PII**; about 2–5 ms of overhead.
 
 | Technique | Detail |
 |---|---|
@@ -239,8 +239,9 @@ The gateway sits between the application and the provider, so it must pass token
 | Warm connection pools | undici keep-alive pools to Gemini and Groq, opened at startup, so no TLS handshake per request |
 | Async logging | pino with an async transport, so logging never blocks the event loop |
 | Precompiled work | PII regexes compiled once (measured: ~11 µs per KB scanned); a team's blocked topics compiled into one regex, cached with its key record; ajv validators compiled and cached by schema (LRU, 256) |
-| Expensive stages are optional | The embedding call (~25 ms) runs only on cache-enabled routes, after the exact-match Redis check |
-| **Embedding time limit** | The embedding call is the only stage whose p95 can exceed the whole budget (it's a network call, and its tail can pass 80 ms). It gets a hard **30 ms limit**: on timeout the semantic lookup is skipped and the request goes to the provider (fail-open, `cache_decision: bypass:embed_timeout`). The worst-case overhead on cache routes is then capped at about 40 ms |
+| Expensive stages are opt-in | The embedding call is a network call to Gemini (`gemini-embedding-2`), **measured at p50 ≈ 525 ms (452–700 ms)** on the free tier from India on 2026-12-22. It runs only (a) for teams that have blocked topics (the semantic topic check, §8.3) and (b) on cache-enabled routes after the exact-match Redis check misses (§9). One request makes **at most one** embedding call, shared by both. Everything else never pays for it |
+| **Embedding time limit** | A hard limit, `EMBEDDING_TIMEOUT_MS` (default 1000 ms): on timeout the request goes on without it (topic check by phrases only, `topic_check: phrase_only`; cache exact-only, `cache_semantic: embed_unavailable`). After a provider 429 the gateway stops calling for the provider's RetryInfo delay (30 s if none), and after 3 failures in a row for 30 s, so requests never queue behind a call that would fail. **The < 50 ms overhead target therefore excludes this opt-in stage**: a team that enables blocked topics or a cached route accepts ~0.5 s on a miss with today's provider, in exchange for semantic matching. The stage is recorded separately (`timings.embed`) so overhead without it stays measurable. A self-hosted or regional embedding model would bring it to ~10–30 ms (§22) |
+| Cache reads bounded | Each Redis/Postgres read of the cache is bounded by `CACHE_READ_TIMEOUT_MS` (default 250 ms): slower = a miss. A dedicated small Postgres pool (10 connections, 2 s statement timeout) keeps cache searches away from other queries |
 | PII look-ahead only when needed | The stream relay buffers a chunk only when it ends with a possible partial PII token (an open `[` with no `]`); every other chunk passes through immediately |
 
 **Estimated cost per stage (no cache):** parsing and validation 0.5–2 ms · auth < 0.1 ms · Lua admission + reservation 0.5–1 ms · render < 0.1 ms · PII detection 0.2–1 ms · vault write ~0.5 ms (only when PII is found) · routing < 0.1 ms · building the provider request 0.5–1 ms → **about 3–6 ms at p50, 10–15 ms at p95** under 50 concurrent streams. These are estimates. Real p95 depends on network conditions, Redis operations, serialization and the deployment environment, so **the 50 ms target is something we benchmark (§17), not something we assume.**
@@ -452,15 +453,15 @@ A plain "check, then charge afterwards" lets 20 simultaneous requests all pass t
   | `kind` | What | Charged to |
   |---|---|---|
   | `charge` | The LLM call: the attempt that served the response (later, also the JSON repair retry, Phase 7) | The calling team |
-  | `embedding` | The semantic-cache or blocked-topic embedding call | The calling team |
+  | `embedding` | The request's embedding call (blocked-topic check and semantic cache share one, §8.3): `gemini-embedding-2`, input tokens at $0.20 per 1M (paid list price; free on the free tier). It rides the same settle event as the charge, as its own row | The calling team |
   | `shadow` | Shadow traffic to a candidate model | A **platform** account (never the team's budget) |
   | `eval` | Eval runs | The eval team |
   | `adjustment` | Corrections (e.g. from reconciliation) | The affected account |
 
 - **Rounding:** the ledger stores exact values: `cost_usd numeric(24,12)` and `cost_inr numeric(28,16)` hold a per-token price × tokens × rate without loss. Redis counters hold integer micro-rupees, each charge **rounded up**, so Redis can only be slightly ahead of the ledger, never behind (reconciliation compares on the same rounding). Rounding for display happens only at the edges.
 - **What we can't reconcile on the free tier:** the provider bills ₹0, so there is no invoice to compare against. In production, a job would compare the ledger with the providers' billing exports.
-- **What is charged:** the attempt that served the response, at the price version in force when it was routed. A failed attempt (error, timeout, chaos) returns no usage from the provider, so it is not charged; its reservation is simply replaced by the next attempt's. Streams are charged like any other response (`stream_options.include_usage` is always requested from the provider; the usage chunk is forwarded only if the client asked for it). Cache hits cost ₹0.
-- **Estimates:** a charge is **never** made from characters or bytes. The reservation uses a guaranteed upper bound (UTF-8 bytes, §7.2), and is always settled to actual usage. Only when a served response's usage never arrives (a client disconnect mid-stream, or a stream that broke before its usage chunk) is the charge estimated, with a real tokenizer (o200k, loaded lazily, after the response). Such charges are flagged `estimated` in the ledger and `usage_estimated: true` on the trace, and the share of estimated traces is shown on the dashboard (it should be close to 0%).
+- **What is charged:** the attempt that served the response, at the price version in force when it was routed. A failed attempt (error, timeout, chaos) returns no usage from the provider, so it is not charged; its reservation is simply replaced by the next attempt's. Streams are charged like any other response (`stream_options.include_usage` is always requested from the provider; the usage chunk is forwarded only if the client asked for it). A cache hit costs no model tokens; its only charge is the question's embedding, if one was made.
+- **Estimates:** a charge is **never** made from characters or bytes. The reservation uses a guaranteed upper bound (UTF-8 bytes, §7.2), and is always settled to actual usage. Only when a served response's usage never arrives (a client disconnect mid-stream, or a stream that broke before its usage chunk) is the charge estimated, with a real tokenizer (o200k, loaded lazily, after the response). Such charges are flagged `estimated` in the ledger and `usage_estimated: true` on the trace, and the share of estimated traces is shown on the dashboard (it should be close to 0%). The one exception is an embedding call whose response reports no token count (Gemini always reported one in our tests): it is charged at its upper bound, the UTF-8 bytes sent, and flagged `estimated`.
 - ₹ = (prompt − cached) × input price + cached × cached-input price (when the provider reports cached tokens) + completion × output price, × the configured exchange rate. On the free tier, this is what the request *would* cost.
 - **Prices** come from the versioned `provider_pricing` table (price changes need no deploy). Providers price in USD and we bill in ₹, so each pricing row also stores the **`usd_inr_rate`** in effect. Each ledger entry stores the `pricing_id` **and** the rate used, so every past cost can be reproduced exactly.
 - **Reconciliation test:** for recorded real responses, stored usage must **exactly equal** the provider-reported usage.
@@ -513,9 +514,14 @@ What is tokenized: every message's content (string or text parts, any role) and 
 
 ### 8.3 Blocked topics
 Each team has a list (at most 100, set by `POST /api/eval/team` or `PATCH /api/teams/:id/guardrails`). A match returns 400 `content_policy_violation` (`param: messages`, the topic named in the message), before any provider is called or any value is written to the vault; the trace has `status: policy_blocked` and `blocked_topic`.
-- **Phrase matching (now):** the topic's words in order, as whole words, in any case and Unicode form (NFKC), with any punctuation or spacing between them and a plain plural ending: "crypto trading" matches "Crypto-Trading" and "crypto tradings", never "cryptocurrency trading". Works in any script (Hindi topics too). One compiled regex per team, cached with its key record.
-- **Embedding similarity (Phase 8):** added with the semantic cache, reusing the embedding it computes anyway, so it costs no extra provider call.
-- Checked: the users' messages. The system prompt and tool output are the team's own application, not its users.
+- **1. Phrase matching:** the topic's words in order, as whole words, in any case and Unicode form (NFKC), with any punctuation or spacing between them and a plain plural ending: "crypto trading" matches "Crypto-Trading" and "crypto tradings", never "cryptocurrency trading". Works in any script (Hindi topics too). One compiled regex per team, cached with its key record. No I/O.
+- **2. Meaning (embedding similarity):** for every request of a team that has topics, the last user message is embedded (`gemini-embedding-2`, 768 dimensions, the documented "sentence similarity" task prefix) and compared with each topic's embedding; similarity ≥ `TOPIC_SIMILARITY_THRESHOLD` (default **0.80**) blocks it (`blocked_by: semantic`). Calibrated on 2026-12-22: questions about a topic scored 0.82–0.88 against it, unrelated questions at most 0.75.
+  - The text is **PII-masked before it is embedded**: an embedding call goes to a provider, and raw PII never does.
+  - Topic embeddings are computed once: in memory (LRU, 10 000) and in Redis for 30 days (`emb:<model>:<dims>:<sha256(task + text)>`, raw float32), so every gateway shares them and a request sends only its own question.
+  - The same embedding is reused by the semantic cache (§9): at most **one** embedding call per request. It is charged to the team (§7.3) like any call.
+  - **Fail-open to phrases:** if no embedding can be had in time (timeout, provider error or 429 backoff, the team's budget cannot cover it, no Gemini key), the phrase check stands alone. The trace says which ran: `topic_check: semantic | phrase_only`, and `topic_similarity` (the highest).
+  - Cost: ~0.5 s on today's free-tier provider (§5.2) for teams that use blocked topics; teams without topics never pay it.
+- Checked: the users' last message. The system prompt and tool output are the team's own application, not its users.
 
 ### 8.4 JSON-schema output
 For non-streaming requests with `response_format: json_schema`, the response (after PII restore: what the client gets) is validated with ajv. If it fails, the validation errors are sent back to the model for **exactly one** repair attempt.
@@ -531,64 +537,95 @@ For non-streaming requests with `response_format: json_schema`, the response (af
 
 **Principle:** a similar question does not always mean the same answer is appropriate. "Can I get a refund?" depends on the customer's order and eligibility. We **cache only what is provably generic**, and when in doubt we don't: a miss costs a few rupees, a wrong answer costs a customer.
 
-**Technology:** Redis for the exact-match layer; pgvector (HNSW) for vector similarity. Qdrant is the documented alternative at scale.
+**Technology:** Redis for the exact-match layer; Postgres + pgvector for the semantic layer, searched **exactly** (every entry of the fingerprint compared), not through an approximate index: a filtered HNSW scan can return fewer matches than exist. HNSW with iterative scans (or Qdrant) is the path when one fingerprint holds tens of thousands of entries (§22). Code: `gateway/src/cache/`.
+
+**Every failure is a miss, never an error:** Redis or Postgres down or slow (each read bounded by `CACHE_READ_TIMEOUT_MS`, 250 ms), embedding unavailable. The cache can only turn a request into a hit or let it through.
 
 ### 9.1 Caching is opt-in per route
-Each route policy has a `cache_scope`:
+A team's rules live in `platform.cache_rules (team, route)`: the route's own rule, else the team's `*` rule, else **not cached**. Each rule has a scope:
 
-| `cache_scope` | Meaning | Example |
+| `scope` | Meaning | Example |
 |---|---|---|
-| `none` (**default**) | Never cached | Refund eligibility, order status, anything about one customer |
+| `none` (**the default: no rule**) | Never cached | Refund eligibility, order status, anything about one customer |
 | `team` | Shared across the team's requests | Delivery hours, menu FAQs, summarizing public text |
-| `user` | Shared only for the same end user (OpenAI `user` field or `X-Tomato-User`) | The same user repeating a personal question |
+| `user` | Shared only for the same end user (OpenAI `user` field, else `X-Tomato-User`, ≤ 256 characters). Without one, the request is not cached | The same user repeating a question |
 
-A client can always opt out with `Cache-Control: no-cache`.
+The route is the `X-Tomato-Route` header. A rule may set its own threshold and TTL; otherwise the team defaults apply (`team_policies.default_cache_threshold` 0.95, `default_cache_ttl_s` 3600). `team_policies.cache_enabled = false` switches the whole team off.
+
+Admin API (`requireAdmin`; every change in one transaction with its audit entry, then `team.updated` so every gateway re-reads the key records that carry the policy):
+
+| Endpoint | Does |
+|---|---|
+| `GET /api/teams/:id/cache` | `{enabled, threshold, ttl_s, rules: [{route, scope, threshold, ttl_s}]}` |
+| `PATCH /api/teams/:id/cache` | `{enabled?, threshold?, ttl_s?}`: only the fields sent change |
+| `PUT /api/teams/:id/cache/rules/:route` | `{scope, threshold?, ttl_s?}`: the whole rule of one route (`*` = every route without its own); omitted = team default |
+| `DELETE /api/teams/:id/cache/rules/:route` | 404 `cache_rule_not_found` if there was none |
+| `POST /api/teams/:id/cache/purge` | Deletes the team's entries: `{deleted: n}` |
+
+Bounds (same in the validator and the table CHECKs): threshold 0.90–1, TTL 60 s–7 days, route `*` or the `X-Tomato-Route` pattern.
+
+A client can always opt out: `Cache-Control: no-cache` skips the lookup, `no-store` also skips the write (both are bypasses).
 
 ### 9.2 Key and isolation
-- **Fingerprint:** `sha256(team · cache_scope [· user] · model alias · system prompt · prompt version · every message except the last · tools · response_format)`.
-- **Exact layer:** Redis lookup on `sha256(fingerprint · normalized last user message)`.
-- **Semantic layer:** a pgvector search filtered by `team_id` **and** `fingerprint` (and by `user_id` for `user` scope) and not expired.
-- Different context means a different fingerprint, so the lookup can't match. Different teams can never match.
+- **Fingerprint:** `sha256` of a canonical JSON (keys sorted) of: team · scope · `sha256(team, user)` for `user` scope · the requested model · the routing policy that applies (its id, version, and its model list) · the team policy version · the prompt version (Phase 9) · every message except the last (system prompt included) · `top_p`, `stop`, penalties, `response_format`, `reasoning_effort`. Not temperature (≤ 0.3 here), seed, the output cap or `stream`: a finished answer is the same answer.
+- **Exact key:** `sha256(fingerprint · 0x00 · normalized last user message)` (NFKC, lower case, single spaces, no trailing punctuation). Exact layer: Redis `cache:x:<exact key>` → the answer, with the entry's TTL.
+- **Semantic layer:** `platform.semantic_cache`, filtered by `team_id` **and** `fingerprint` and not expired, the 5 nearest by cosine, then the guards (§9.4). The end-user id is never stored, only its hash inside the fingerprint.
+- Different context means a different fingerprint, so a lookup can't match. Team A can never match team B: the team is in the fingerprint and filtered as well.
 
-**Latency bound:** the embedding call has a 30 ms limit; on timeout the semantic layer is skipped (fail-open to the provider), so the cache can never push overhead past the 50 ms target (§5.2).
+**Latency:** the exact layer is one Redis GET (~1 ms). The semantic layer needs the question's embedding (shared with the topic check, §8.3), so it is opt-in per route and bounded by `EMBEDDING_TIMEOUT_MS` (§5.2); questions shorter than 4 words never embed.
 
 ### 9.3 Read-side skips: personalization signals
-These checks are cheap (no I/O) and run **before** the exact-match lookup and **before any embedding is generated**, so a request that can't be cached never pays for an embedding. Even on a cached route, the cache is skipped if any of these hold:
-- `temperature` > 0.3, `n` > 1, or the team has caching disabled
-- tools or tool results are present (agent decisions are never cached)
-- the message contains **PII tokens**
-- the message contains **entities**: order IDs, amounts, dates, account numbers
-- **personal references with no context**: "my order", "my refund", "can I…", "my account" (and Hindi equivalents)
-- a multi-turn conversation whose earlier messages contain any of the above
+These checks are cheap (no I/O) and run **before** the exact-match lookup and **before any embedding is generated**, so a request that can't be cached never pays for one. Each is recorded as `cache_decision: bypass` with `cache_reason`:
+
+| `cache_reason` | When |
+|---|---|
+| `not_enabled` · `team_disabled` | No rule opts the route in · the team switch is off |
+| `client_no_cache` | `Cache-Control: no-cache` or `no-store` |
+| `temperature` | `temperature` > 0.3, **or not sent** (OpenAI's default is 1: an answer meant to vary is not cached). Clients that want caching send `temperature` ≤ 0.3. (`n` > 1 is refused at validation.) |
+| `tools` | Tools offered, `tool_choice`, or tool calls/results earlier in the conversation (agent decisions are never cached) |
+| `last_not_user` · `empty` · `too_long` | The last message is not the user's · nothing left after normalizing · more than 4 000 characters |
+| `no_user` | `user` scope without an end-user id |
+| `pii` | The PII guard found values, or the text holds a PII token |
+| `entities` | Any user or assistant message holds order/account IDs (letters and digits mixed, 5+ characters, except units like `5kg` or times like `10am`), numbers of 6+ digits, amounts (₹, Rs, INR, $, rupees, lakh…), dates, or relative times (today, tomorrow, kal, आज…) |
+| `personal` | Personal references in a user message: "my order", "can I…", "I paid…", "refund me", and Hindi/Hinglish equivalents (मेरा, मुझे, mera, mujhe…). Procedural questions ("how do I reset a password") stay cacheable |
 
 ### 9.4 Conservative matching
-- Similarity ≥ the team threshold (default **0.95**; can't be set below 0.90).
-- **Entity guard:** numbers, IDs, dates and amounts must match exactly ("order 1234" vs "order 1235" would otherwise match at ~0.99).
-- **Negation guard:** negation words (not, never, can't, नहीं) must match ("Can I cancel?" vs "Can't I cancel?").
-- **Short-query guard:** queries of fewer than ~4 words are served by **exact match only**, because their embeddings are unreliable.
+- Similarity ≥ the rule's threshold (default **0.95**; never below 0.90). Calibrated on 2026-12-22 with `gemini-embedding-2`: paraphrases scored 0.951–0.979; near-misses scored up to 0.958 (negation), 0.943 (different amount), 0.936 (different item), 0.932 (Hindi vs English), 0.919 (different day). The threshold alone does not separate them, so the guards below do; they hold whatever the score.
+- **Numbers guard:** every number must match exactly ("5 kg" vs "10 kg").
+- **Calendar guard:** day and month names must match ("Sunday" vs "Monday").
+- **Negation guard:** negation (not, no, never, can't, nahi, नहीं, मत…) must be on both or neither.
+- **Script guard:** the same writing systems: a Hindi question never gets an English answer.
+- **Word-swap guard:** if the two questions differ by only one or two content words, that difference is exactly what was asked ("paneer tikka" vs "chicken tikka"): no match. Real paraphrases differ in more words, or only in order and function words.
+- **Short-query guard:** questions of fewer than 4 words are served by **exact match only**.
+- **Output cap:** a hit is refused to a client whose `max_tokens` / `max_completion_tokens` is below the entry's answer tokens.
 
 ### 9.5 Write-time check: we check the answer, not just the question
-A response is stored only if **all** of these hold:
-- the response contains **no PII tokens**
-- the response contains **no entities that were absent from the question**; if it does, it drew on hidden or personal context ("Yes, your order TMT-1042 of ₹449 is eligible" can never be stored for "Can I get a refund?")
-- `finish_reason = stop`, the output is schema-valid, and it isn't an error
-- the route's `cache_scope` is not `none`
+After a miss, the answer is stored (after the response, never awaited) only if **all** of these hold, else `cache_write: rejected` with `cache_write_reason`:
+- `client_no_store`: the client did not send `Cache-Control: no-store`
+- `tool_calls`, `truncated`, `finish_reason`: a plain answer that finished (`finish_reason = stop`), not cut by the cap
+- `schema`: valid (or repaired) against the request's JSON schema, if any
+- `empty`, `too_long`: non-empty, at most 100 000 characters
+- `pii`, `entities`: the answer holds **no PII (values or tokens) and no entities at all** (the same signals as §9.3). The question had none (else it was bypassed), so any entity in the answer came from hidden or personal context: "Yes, your order TMT-1042 of ₹449 is eligible" is never stored
+- a streamed answer is stored only if the whole stream reached the client
 
-Every entry has a TTL.
+The entry stores the answer text, the provider and model that wrote it, the visible answer tokens, and the question's embedding (none for short questions or if no embedding was available: exact match only). One entry per exact key (the first wins).
+
+**A hit** is answered in the normal shape (§15A), JSON or SSE (64-character chunks, `[DONE]`): a fresh `id` and `created`, `model` = the model that wrote it, `finish_reason: stop`, **usage 0** (nothing was spent). Headers: `X-Tomato-Cache: hit | miss | bypass` on every chat response; for hits `X-Tomato-Cache-Layer: exact | semantic` and `X-Tomato-Cache-Similarity`. A hit makes no reservation and calls no provider; if an embedding was made, that is its only charge.
 
 ### 9.6 Freshness
-The prompt version is part of the fingerprint, so promoting a new version stops older cached answers from being served. A policy change invalidates that team's cache entries.
+Every entry has a TTL (`expires_at`; the Redis copy expires with it); every read checks it, and the trace worker deletes expired rows hourly. The fingerprint holds the **team policy version** (`team_policies.updated_at`, in microseconds: every guardrail or cache change, and every rule change, moves it), the **routing policy** (version and model list) and the **prompt version**: any change makes the team's older entries unreachable at once, in Redis and Postgres. `POST …/cache/purge` deletes the rows and moves the version too, so the Redis copies are unreachable immediately.
 
 ### 9.7 Observability and tests
-- Each trace records `cache_decision` (`hit` · `miss` · `bypass:<reason>`), `cache_write` (`stored` · `rejected:<reason>`) and the similarity score.
-- The dashboard shows the **hit rate** (hits ÷ cacheable requests) and a breakdown of skip and rejection reasons.
-- Tests that make no LLM calls, always run in CI:
-  - two customers asking "Can I get a refund?" with different order contexts never cross-hit
-  - a response with an entity not in the question is not stored
+- Each trace records `cache_decision` (`hit` · `miss` · `bypass`), `cache_reason`, `cache_layer`, `cache_similarity` (of the hit, or the best candidate of a miss), `cache_semantic` (`searched` · `short_query` · `embed_unavailable` · `budget` · `store_unavailable`), `cache_write` (`stored` · `rejected`) with `cache_write_reason`, and `embedding_tokens` / `embedding_cost_inr`.
+- Rollups count `cache_hits` and `cache_misses`; `GET /api/analytics/metrics` returns `cache: {hits, misses, hit_rate}` (hits ÷ cacheable requests; bypasses are not cacheable and not counted). Reasons are per trace (`/api/traces`).
+- Tests that make no LLM calls, always run in CI (`gateway/src/cache/*.test.ts`, `chat.cache.test.ts`, `tests/integration/semantic-cache.test.ts`):
+  - two customers asking "How long will the refund take?" in different order contexts never cross-hit (both bypass on `entities`)
+  - a response naming an order, an amount or a date is not stored
   - a response with a PII token is not stored
-  - negated and non-negated versions of a question don't match
+  - negated and non-negated versions of a question don't match, even at similarity 0.99; nor different numbers, days, scripts or a swapped item
   - a `user`-scoped entry is never served to another user
   - team A never hits team B's entries
+  - a store or embedding outage is a miss, never an error; real pgvector search order, team/fingerprint/expiry filters
 
 ---
 
@@ -608,7 +645,7 @@ Every request to `POST /v1/chat/completions` gets **exactly one** trace on **eve
 | Budget can't be checked (503, Redis down) | `status: budget_unavailable` |
 | Providers at capacity (429, §6.3) | `status: providers_rate_limited`; every attempt with HTTP status and `Retry-After`; the `Retry-After` sent and its source |
 | Guardrail block (400) | `status: policy_blocked`, `blocked_topic` |
-| Cache hit | `cache_decision: hit`, ₹0, no provider attempts |
+| Cache hit | `cache_decision: hit` and `cache_layer`; no provider attempts; the only cost is the question's embedding, if one was made |
 | Provider failures (with or without fallback) | Every attempt in `trace_attempts`; `status: success` or `provider_failed` |
 | Stream breaks after it started (the 200 is already sent) | `status: provider_failed`, `http_status: 200`, `error_code` |
 | Client disconnect | `status: client_aborted`, provider call cancelled, usage settled; `http_status` is what was sent, or 499 ("client closed request") if nothing was |
@@ -622,22 +659,23 @@ A test (`tracing/traces.http.test.ts`, real HTTP) checks that each of these path
 | Routing | `model_requested`, `provider`, `model`, `routing_reason`, `fallback_used`, `attempts[]` (provider, model, outcome / error class, HTTP status, provider `Retry-After`, ms, retry used), `skipped[]` (model, provider, reason), `chaos`, `breaker_states` |
 | Usage | `input_tokens`, `output_tokens`, `cost_inr`, `usage_estimated` |
 | Latency | `latency_ms`, `ttft_ms`, `provider_latency_ms`, `overhead_ms`, **`timings`** (per stage, below) |
-| Cache | `cache_decision` (`hit` · `miss` · `bypass:<reason>`), `cache_write`, `similarity` |
-| Guardrails | `pii_mode`, `pii_types` (types only, never values), `pii_vault` (not_needed · stored · unavailable · collision), `pii_applied` (none · tokens · masks), `pii_restored` (count), `blocked_topic`, `schema_valid`, `repair_used` |
+| Cache | `cache_decision` (`hit` · `miss` · `bypass`), `cache_reason`, `cache_layer`, `cache_similarity`, `cache_semantic`, `cache_write`, `cache_write_reason` (§9.7) |
+| Embedding | `embedding_tokens`, `embedding_cost_inr`: the request's embedding call (topic check and cache share one), charged as its own ledger row; `cost_inr` in the rollups includes it |
+| Guardrails | `pii_mode`, `pii_types` (types only, never values), `pii_vault` (not_needed · stored · unavailable · collision), `pii_applied` (none · tokens · masks), `pii_restored` (count), `blocked_topic`, `topic_check` (semantic · phrase_only), `topic_similarity`, `schema_valid`, `repair_used` |
 | Prompt | `prompt_name`, `prompt_label`, `prompt_version` |
 | Outcome | `status` (success · client_error · auth_error · rate_limited · budget_exceeded · budget_unavailable · providers_rate_limited · policy_blocked · provider_failed · client_aborted · server_error), `http_status`, `error_code`, `stream` |
 | Content | `prompt_preview` (the last user message) and `response_preview`: the text as it went to and came from the provider (PII tokenized), masked again, then cut to 500 characters, subject to sampling (10.5) |
 
 A `POST /v1/pii/restore` call sends an event of kind `pii_restore`: it carries only the restore counts per type, and the worker turns it into `pii_restore_audit` rows, not a trace row or rollup (it is not a model request).
 
-**Per-stage timing breakdown (`timings`)**, which answers "was the provider slow? did we retry? did the cache step take long?":
+**Per-stage timing breakdown (`timings`, ms, flat)**, which answers "was the provider slow? did we retry? did the cache step take long?". Only the stages a request went through appear; attempts, with their own times, are in `attempts[]`:
 ```json
-{ "auth": 0.4, "rate_limit": 0.8, "budget": 0.6, "prompt_render": 0.2, "guardrails_in": 1.1,
-  "cache": { "exact": 0.5, "embed": 24, "vector_search": 6 }, "routing": 0.3,
-  "attempts": [ {"provider":"groq","error":"503","ms":310}, {"backoff_ms":180},
-                {"provider":"gemini","ttft_ms":420,"ms":1600} ],
-  "guardrails_out": 2.1, "repair_retry_ms": 0 }
+{ "validate": 0.4, "auth": 0.1, "admit": 0.9, "embed": 512.3, "guardrails_in": 514.0,
+  "cache": 3.1, "cache_exact": 0.6, "cache_search": 2.2, "routing": 0.2,
+  "provider": 1240.5, "provider_ttft": 410.2, "failover": 1241.0,
+  "guardrails_out": 0.8, "overhead": 516.9 }
 ```
+`embed` is the embedding call (inside `guardrails_in` when the topic check made it, inside `cache` otherwise); overhead without it is `overhead − embed` (§5.2).
 
 ### 10.2 Tracing across the whole flow (agent sessions)
 - The gateway accepts and returns the W3C **`traceparent`** header: it continues the caller's trace (same `trace_id`, the caller's span as `parent_span_id`, a new span for the request) or starts one, and returns `traceparent` naming its own span, so the caller can link to it. An invalid header starts a new trace. **`X-Tomato-Session-Id`** (optional) groups the calls of one agent conversation. The refund agent opens one trace per customer message; each gateway call and each **tool call** is a child span (tool spans are written by the agent to the same pipeline).
@@ -863,6 +901,7 @@ Each service connects as its own database role with the minimum permissions it n
 ```
 users ──< team_members >── teams ──┬──< api_keys
                                    ├──< team_policies ──< blocked_topics
+                                   │                  └──< cache_rules
                                    ├──< budgets
                                    ├──< usage_reservations
                                    ├──< usage_ledger ──> provider_pricing
@@ -888,14 +927,15 @@ provider_pricing · provider_health_events · audit_logs · pii_restore_audit
 
 | Table | Key columns | Notes |
 |---|---|---|
-| `team_policies` | PK `team_id`, `pii_mode` (restore · mask · tokenize_only, default restore), `pii_ttl_s` (60–604,800, default 86,400), `store_prompts` (default true); the cache columns `cache_enabled`, `default_cache_threshold`, `default_cache_ttl_s` arrive in Phase 8 | One row per team (migration 008); a team without one gets the defaults. Changed by `PATCH /api/teams/:id/guardrails`, audited in `audit_logs`, and reaches gateways through `team.updated` |
-| `blocked_topics` | `team_id`, `topic` (unique per team), `embedding vector(768)` | Child of `team_policies`; the embedding is filled in Phase 8 for similarity matching (§8.3) |
+| `team_policies` | PK `team_id`, `pii_mode` (restore · mask · tokenize_only, default restore), `pii_ttl_s` (60–604,800, default 86,400), `store_prompts` (default true), `cache_enabled` (default true), `default_cache_threshold` (0.90–1, default 0.95), `default_cache_ttl_s` (60–604,800, default 3,600), `updated_at` (touch trigger) | One row per team (migrations 008, 010); a team without one gets the defaults. Changed by `PATCH /api/teams/:id/guardrails` and the cache API (§9.1), audited in `audit_logs`, and reaches gateways through `team.updated`. `updated_at` (in microseconds) is the team's **cache version**, part of every fingerprint (§9.6) |
+| `blocked_topics` | `team_id`, `topic` (unique per team) | Child of `team_policies`. Topic embeddings are not stored here: they are a derived value of (model, text), cached in Redis (`emb:*`, §8.3), so a model change needs no migration |
+| `cache_rules` | PK (`team_id`, `route`), `scope` (none · team · user), `threshold` (0.90–1, NULL = team default), `ttl_s` (60–604,800, NULL = team default), `created_at`, `updated_at` | Child of `team_policies` (cascade). `route` = an `X-Tomato-Route` value or `*` (every route without its own rule). No row = not cached (§9.1). Read with the key record, like the rest of the policy |
 
 **Routing**
 
 | Table | Key columns | Notes |
 |---|---|---|
-| `routing_policies` | `id`, `team_id` (null = platform), `route` (null = team default), `strategy`, `timeout_ms`, `cache_scope`, `cache_threshold`, `cache_ttl_s`, `shadow jsonb`, `experiment_id`; unique (team, route) | (team, route) → team → platform lookup |
+| `routing_policies` | `id`, `team_id` (null = platform), `route` (null = team default), `strategy`, `timeout_ms`, `shadow jsonb`, `experiment_id`; unique (team, route) | (team, route) → team → platform lookup. Cache settings are **not** here: a routing policy row needs its model list, and opting a route into the cache should not require one (`cache_rules` instead) |
 | `routing_policy_providers` | `policy_id`, `position`, `provider`, `model`, `role` (primary · fallback · shadow), `weight`; unique (policy, position) | **Ordered** primary and fallback list with foreign-key integrity; `weight` also serves A/B arms |
 | `ab_experiments` | `team_id`, `route`, `status`, `started_at`; arms via `routing_policy_providers.weight` | §19 |
 
@@ -907,7 +947,7 @@ provider_pricing · provider_health_events · audit_logs · pii_restore_audit
 | `usage_reservations` | `request_id` (PK), `team_id`, `key_id`, `reserved_inr numeric(28,16)`, `reserved_tokens`, `status` (held · expired · settled · released), `created_at` (admission time), `settled_at` | Durable record of every reservation; written asynchronously from the `usage` stream. Status only moves forward, so events can arrive in any order. Index `(team_id, created_at)` |
 | `usage_ledger` | `id`, `request_id`, `team_id` (NULL = the platform account, for shadow traffic), `key_id`, `kind` (charge · embedding · shadow · eval · adjustment), `provider`, `model`, **`pricing_id`**, **`usd_inr_rate`**, `prompt_tokens`, `cached_tokens`, `completion_tokens`, `reasoning_tokens`, `cost_usd numeric(24,12)`, `cost_inr numeric(28,16)`, `usage_estimated`, `note` (why, for adjustments), `created_at` | **Append-only and immutable** (a trigger rejects `UPDATE`/`DELETE`). Idempotency: a partial unique index on `(request_id, kind)` where `kind <> 'adjustment'`. Corrections are new `adjustment` entries. Checks: cached ≤ prompt, reasoning ≤ completion, only adjustments negative, every priced row names its price and rate. Index `(team_id, created_at)` |
 | `v_budget_usage` (view) | `team_id`, period (daily · monthly), `period_start`, `spent_inr`, `spent_tokens` | Spend per team and **IST** period, computed from the ledger: the **true** figure. Shadow costs belong to the platform account (`team_id` NULL), so they never count against a team |
-| `provider_pricing` | `id`, `provider`, `model`, `input_per_1m`, `cached_input_per_1m`, `output_per_1m` (reasoning tokens use the output rate), `embedding_per_1m`, `currency` (USD), `usd_inr_rate`, `effective_from`, `effective_to` | **Versioned prices.** A price change needs no deploy, and every past cost can be reproduced from the `pricing_id` stored on its ledger row. Seeded from `catalog.ts` |
+| `provider_pricing` | `id`, `provider`, `model`, `input_per_1m`, `cached_input_per_1m`, `output_per_1m` (reasoning tokens use the output rate), `currency` (USD), `usd_inr_rate`, `effective_from`, `effective_to` | **Versioned prices.** A price change needs no deploy, and every past cost can be reproduced from the `pricing_id` stored on its ledger row. Seeded from `catalog.ts`, plus the embedding model (`gemini/gemini-embedding-2`: its `input_per_1m` is the embedding price, output 0) |
 
 **Provider health**
 
@@ -921,9 +961,9 @@ provider_pricing · provider_health_events · audit_logs · pii_restore_audit
 | `audit_logs` | `actor` (user), `team_id`, `action`, `entity`, `before jsonb`, `after jsonb`, `at` | Every administrative change to members, keys, budgets, policies, prices and prompts |
 | `pii_restore_audit` | `request_id`, `team_id`, `scope`, `token_type` (PHONE · EMAIL · AADHAAR · PAN), `restored` (> 0), `at`; unique (request_id, token_type); index (team_id, at) | Never the value. Written by the trace worker (§8.2); append-only (a trigger rejects `UPDATE` and `DELETE`) |
 
-**`semantic_cache`** (cache entry metadata and vector in one row; once vectors move to Qdrant, the row keeps the metadata plus the Qdrant point ID): `team_id`, `scope`, `user_id`, `fingerprint bytea`, `query_text` (tokenized), `embedding vector(768)`, `response jsonb`, `model`, `hits`, `created_at`, `expires_at`.
-- Indexes: B-tree `(team_id, fingerprint, expires_at)` and HNSW on `embedding` (cosine).
-- **Filter first, then compute exact distance:** an approximate HNSW search combined with a filter can return too few rows, because it finds neighbours first and filters them afterwards. The (team, fingerprint) filter is very selective, so the query filters through the B-tree first and computes **exact** cosine distance over the few remaining rows. That's faster and exact. HNSW is used only when one fingerprint group grows large.
+**`semantic_cache`** (migration 010; one row per cached answer, metadata and vector together; if vectors ever move to Qdrant, the row keeps the metadata plus the point ID): `id`, `team_id` (FK teams, cascade), `scope` (team · user), `user_hash bytea(32)` (sha256 of team + end user; required exactly for `user` scope, the id itself is never stored), `fingerprint bytea(32)`, `exact_key bytea(32)` (unique: one entry per exact question), `query_text` (1–4,000), `embedding vector(768)` (NULL: exact match only), `content` (1–100,000), `provider`, `model`, `completion_tokens`, `hits`, `created_at`, `expires_at` (> created_at).
+- Indexes: B-tree `(team_id, fingerprint, expires_at)` and `(expires_at)` (for the hourly cleanup). **No HNSW index.**
+- **Filter first, then compute exact distance:** an approximate HNSW search combined with a filter can return too few rows, because it finds neighbours first and filters them afterwards. The (team, fingerprint) filter is very selective, so the query filters through the B-tree first (a `MATERIALIZED` CTE, so the planner cannot reorder it) and computes **exact** cosine distance over the few remaining rows. That's faster and exact. HNSW (with pgvector's iterative scans) becomes worth it only if one fingerprint group grows to tens of thousands of entries.
 
 ### 13.4 `platform`: evaluations, shadow, feedback
 ```
@@ -989,7 +1029,8 @@ customers ──< orders ──< refunds (unique order_id)
 | `cb:{provider}:{model}:probe` | String (`SET NX PX`) | The single HALF-OPEN probe | Attempt timeout |
 | `cool:{provider}:{model}` | String | 429 cooldown (`Retry-After`, else the configured default); its PTTL gives the time left, used for the client's `Retry-After` | 1–60 s |
 | `lat:{provider}:{model}:{ttft\|total}` | List (latest 200) | p50 for the `fastest` strategy | 1 h |
-| `cache:x:{hash}` | String | Exact-match cache | Route TTL |
+| `cache:x:{exact key hex}` | String (JSON: entry id, answer, provider, model, answer tokens) | Exact-match cache layer; Postgres `semantic_cache` is the record, this is the fast copy (§9.2) | The entry's TTL |
+| `emb:{model}:{dims}:{sha256(task + text)}` | String (raw float32, `dims` × 4 bytes) | Blocked-topic embeddings, shared by every gateway (§8.3) | 30 days |
 | `pii:{<team>:<scope>}:<token>` | String (HMAC fingerprint + AES-GCM ciphertext) | PII vault; the braces are a hash tag, so one request's keys share a slot | `pii_ttl_s` (24 h) |
 | `idem:{team}:{key}` | String (response or in-flight marker) | `Idempotency-Key` | 24 h |
 | `negkey:{hash}` | String | Negative cache for invalid keys | 60 s |
@@ -1078,7 +1119,7 @@ The client-facing API keeps OpenAI response semantics, because the evaluators' t
 | Errors | `{"error": {"message", "type", "param", "code"}}` with the matching HTTP status: 400 `invalid_request_error`, 401 `authentication_error`, 403 `permission_error`, 404 `not_found_error`, 429 (`code`: `rate_limit_exceeded` / `budget_exceeded` for the team's own limits, `providers_rate_limited` for provider capacity): `rate_limit_exceeded` and `providers_rate_limited` carry `Retry-After`; `budget_exceeded` carries none (waiting seconds doesn't fix a used-up budget) and sends `x-should-retry: false`, which the official OpenAI SDKs obey, so they don't retry it automatically, 500 `api_error`, 502/503 provider errors, 503 `api_error` with `code: budget_unavailable` + `Retry-After` when a team's budget can't be checked (Redis down, §7.2) |
 | Request fields | Supported: `model`, `messages` (system / user / assistant / tool), `tools`, `tool_choice`, `stream`, `stream_options`, `temperature`, `top_p`, `max_tokens` / `max_completion_tokens`, `stop`, `response_format`, `reasoning_effort`, `user` (accepted, never forwarded upstream), `seed`, `presence_penalty`, `frequency_penalty`, `parallel_tool_calls`; text content parts; `developer` role (sent as `system`). **Fields that would change the answer and can't be honoured return a clear 400** with `param` set: `n` > 1, `logprobs`, `top_logprobs`, `logit_bias`, `audio`, non-text `modalities`, `prediction`, image/audio content parts, legacy `functions`/`function_call`. **Bookkeeping fields are accepted and ignored**: `store`, `metadata`, `service_tier`, `n: 1`. Unknown fields are ignored, so newer SDKs keep working |
 | Tomato extensions | Behaviour controls go in `X-Tomato-*` request headers, plus one optional `prompt` request field (§11.1). **No extra fields in response bodies**; metadata travels in `X-Tomato-*` response headers. Tracing uses the standard W3C `traceparent` header, in and out (§10.2), plus the optional `X-Tomato-Session-Id` |
-| Cache hits | The same response shape, with a fresh `id` and `created`; only `X-Tomato-Cache: hit` reveals it |
+| Cache hits | The same response shape (JSON or SSE), with a fresh `id` and `created`, `model` = the model that wrote the answer, `finish_reason: "stop"` and **`usage` all 0** (no tokens were spent, §9.5); only `X-Tomato-Cache: hit` (and `-Layer`, `-Similarity`) reveals it |
 | `GET /v1/models` | `{object: "list", data: [{id, object: "model", created, owned_by}]}`, including `auto` |
 | Verified by | Compatibility tests with the official `openai` SDK and LangChain `ChatOpenAI` (§21) |
 
@@ -1205,16 +1246,26 @@ Lets external AI agents interact with the platform through MCP tools.
 - Text-only: image and audio inputs are rejected (neither free-tier model set we route to supports them uniformly).
 - There's no provider switch once a stream has started.
 - ₹ figures on the free tier are computed from list prices.
-- The semantic cache *minimizes* wrong answers through opt-in scopes, read-side skips and write-time checks; it can't mathematically guarantee there are none. Pattern-based personalization detection can miss unusual phrasings, which is why caching defaults to off per route.
+- **Semantic cache:**
+  - It *minimizes* wrong answers through opt-in rules, read-side skips, guards and write-time checks; it can't mathematically guarantee there are none. Personalization and entity detection are patterns (English, Hindi, Hinglish) and can miss unusual phrasings, which is why caching is off unless a route opts in.
+  - It is deliberately conservative, so it misses more than it could: any amount, date or ID in an answer blocks storing it (even a generic "delivery is free above ₹199"), a question with no `temperature` is not cached, and the word-swap guard also refuses some true paraphrases ("store" vs "shop"). A miss costs one provider call; a wrong hit costs a customer.
+  - Word order alone is not a guard: "is A better than B" and "is B better than A" have the same content words, and are told apart only by the similarity threshold.
+  - The semantic layer is an exact search per fingerprint; it is fast while a fingerprint holds up to a few thousand entries (§13.3).
+  - A hit does not count toward the budget's reservation: it makes none, and its only charge (an embedding, if made) is settled after.
+- **Embeddings (cache and topic check):**
+  - Measured at ~0.5 s per call on Gemini's free tier, which is far above the 50 ms overhead target: the stage is opt-in, bounded (`EMBEDDING_TIMEOUT_MS`) and reported separately (§5.2). A regional or self-hosted embedding model is the production fix.
+  - Gemini's free tier allows **100 embedded texts per minute per project** (measured): under load, the 429 backoff turns the topic check into phrases only and the cache into exact only until the quota returns, with every such request recorded (`phrase_only`, `embed_unavailable`). The backoff is per gateway process.
+  - Embeddings are charged at the paid list price (free on the free tier, §7.3) and checked against the team's headroom before the call, but not reserved: two concurrent calls can overshoot a nearly-exhausted budget by one embedding each (fractions of a paisa).
+  - Topic similarity is calibrated on one small set (§8.3); a threshold per team is not exposed yet.
 - **Guardrails:**
-  - Topic blocking can be evaded by heavy rephrasing until embedding similarity arrives (Phase 8).
+  - Topic blocking by meaning (§8.3) catches rephrasings the phrase check misses, but it is a similarity threshold, not a classifier: an adversarial rephrasing can still score below it, and when no embedding is available only phrases are checked.
   - A phone number glued to a word without a separator rule (`Mob-9876543210`, `mob9876543210`) is not detected: the same shape as an order id, and precision was chosen over recall (§8.1). Hindi PII detection (Phase 13) is pattern-based.
   - `POST /v1/pii/restore` is authenticated and scoped but not rate-limited or metered.
   - JSON-schema `format` keywords are not checked, and a client schema's own `pattern` regexes run as given: a pathological pattern could stall a gateway process (production: a regex engine with linear time, such as RE2, or validation in a worker thread).
   - The restore audit rides the trace event, so under the pressure that drops traces (§10.3) an audit row can be lost too; the restore itself is unaffected.
   - The JSON repair is skipped when the budget cannot cover it (`skipped_budget`); if a provider reports no usage for it, its tokens are estimated.
 - No Prometheus `/metrics` endpoint yet (future scope, §10.7): live metrics come from our dashboard and the analytics API.
-- The G2 load test uses the mock provider by design. The embedding latency is reported separately.
+- The G2 load test uses the mock provider by design. The embedding latency (an opt-in stage) is reported separately.
 - **Budgets:**
   - A lowered output cap is chosen greedily: one request may take the largest cap that fits, leaving less for the requests behind it in the same moment.
   - When a fallback attempt replaces the reservation, the durable `usage_reservations` row takes the new amount; if the two reserve events of one request arrive in reverse order, the row keeps the older amount. It is an audit figure only: money is in the ledger, and the Redis amount, which enforces the limit, is always current.

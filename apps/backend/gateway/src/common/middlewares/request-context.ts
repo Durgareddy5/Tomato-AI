@@ -1,4 +1,10 @@
-import { formatTraceparent, newRequestId, startSpan, type TraceContext } from '@tomato/core';
+import {
+  formatTraceparent,
+  newRequestId,
+  startSpan,
+  type TraceCache,
+  type TraceContext,
+} from '@tomato/core';
 import type { Logger } from '@tomato/observability';
 import type { Usage } from '@tomato/providers';
 import type { NextFunction, Request, Response } from 'express';
@@ -60,6 +66,8 @@ export interface RequestOutcome {
   clientClosed?: boolean;
   /** Blocked topic, PII handling, JSON-schema check (§8). Counts and kinds only, never text. */
   guardrails?: GuardrailOutcome;
+  /** What the semantic cache did: hit / miss / bypass, and the write after a miss (§9.7). */
+  cache?: TraceCache;
 }
 
 export interface RequestContext {

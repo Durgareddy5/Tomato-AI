@@ -29,7 +29,7 @@ const base = {
   atMs: epochMs,
 };
 
-/** What a served request cost: one `usage_ledger` row of kind `charge`. */
+/** What a served request (or its embedding call) cost: one `usage_ledger` row. */
 export const usageChargeSchema = z
   .object({
     provider: z.string().min(1),
@@ -80,6 +80,12 @@ export const usageEventSchema = z.discriminatedUnion('type', [
     microInr: digits,
     tokens: count,
     charge: usageChargeSchema.optional(),
+    /**
+     * The request's embedding call (semantic cache, topic check): a second
+     * ledger row, of kind `embedding`. Its cost is part of `microInr` and its
+     * tokens of `tokens`, so the counters move once, by the total.
+     */
+    embedding: usageChargeSchema.optional(),
   }),
   /** A reservation outlived its TTL (the gateway died mid-request) and was released. */
   z.object({ ...base, type: z.literal('expire') }),

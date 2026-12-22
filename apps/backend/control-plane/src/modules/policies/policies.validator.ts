@@ -1,4 +1,12 @@
-import { PII_MODES, PII_TTL_SECONDS } from '@tomato/core';
+import {
+  CACHE_ALL_ROUTES,
+  CACHE_SCOPES,
+  CACHE_THRESHOLD,
+  CACHE_TTL_SECONDS,
+  PII_MODES,
+  PII_TTL_SECONDS,
+  ROUTE_NAME_PATTERN,
+} from '@tomato/core';
 import { z } from 'zod';
 
 /**
@@ -28,3 +36,40 @@ export const updateGuardrailsBody = z
   });
 
 export type UpdateGuardrailsBody = z.infer<typeof updateGuardrailsBody>;
+
+const cacheThreshold = z.number().min(CACHE_THRESHOLD.min).max(CACHE_THRESHOLD.max);
+const cacheTtl = z.number().int().min(CACHE_TTL_SECONDS.min).max(CACHE_TTL_SECONDS.max);
+
+/**
+ * PATCH /api/teams/:id/cache: the team's defaults (§9.1). Only the fields
+ * sent change. Same names as GET returns. Bounds are 010_semantic_cache.sql's.
+ */
+export const updateCacheBody = z
+  .object({
+    enabled: z.boolean().optional(),
+    threshold: cacheThreshold.optional(),
+    ttl_s: cacheTtl.optional(),
+  })
+  .strict()
+  .refine((b) => Object.values(b).some((v) => v !== undefined), {
+    message: 'nothing to update: send enabled, threshold or ttl_s',
+  });
+
+/**
+ * PUT /api/teams/:id/cache/rules/:route: the whole rule of one route.
+ * threshold / ttl_s absent or null = the team default.
+ */
+export const putCacheRuleBody = z
+  .object({
+    scope: z.enum(CACHE_SCOPES),
+    threshold: cacheThreshold.nullable().optional(),
+    ttl_s: cacheTtl.nullable().optional(),
+  })
+  .strict();
+
+/** `*` (every route without its own rule) or an X-Tomato-Route value. */
+export const cacheRouteParam = z.object({
+  route: z.string().refine((r) => r === CACHE_ALL_ROUTES || ROUTE_NAME_PATTERN.test(r), {
+    message: 'route must be "*" or 1-64 letters, digits, ".", "_" or "-".',
+  }),
+});

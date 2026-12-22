@@ -23,6 +23,7 @@ beforeAll(async () => {
         route: 'refund-agent',
         strategy: 'quality',
         timeoutMs: 10_000,
+        updatedAt: '2026-12-22T00:00:00.000Z',
         entries: [
           { position: 0, provider: 'mock', model: 'mock-quality', role: 'primary', weight: 100 },
         ],

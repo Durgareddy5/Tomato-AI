@@ -1,10 +1,11 @@
-import { Errors, newId } from '@tomato/core';
-import { withTransaction, type PgPool } from '@tomato/db';
+import { Errors, newId, type CacheRule } from '@tomato/core';
+import { withTransaction, type PgPool, type Queryable } from '@tomato/db';
 import { writeAudit } from '../../common/audit/audit.repository';
 import type { ConfigPublisher } from '../../common/events/config-publisher';
 import type { ApiKeysService, IssuedKey } from '../api-keys/api-keys.service';
 import { apiKeysRepository } from '../api-keys/api-keys.repository';
 import { budgetsRepository } from '../budgets/budgets.repository';
+import { cachePolicyRepository, type CacheSettings } from '../policies/cache-policy.repository';
 import { policiesRepository, type GuardrailSettings } from '../policies/policies.repository';
 import { teamsRepository } from './teams.repository';
 import type { Team, TeamStatus } from './teams.model';
@@ -18,6 +19,26 @@ export const toGuardrailsDto = (g: Guardrails) => ({
   store_prompts: g.storePrompts,
   blocked_topics: g.blockedTopics,
 });
+
+export type CachePolicy = CacheSettings & { rules: CacheRule[] };
+
+/** API (and audit) shape of a team's cache policy (§9.1). */
+export const toCacheDto = (c: CachePolicy) => ({
+  enabled: c.enabled,
+  threshold: c.defaultThreshold,
+  ttl_s: c.defaultTtlSeconds,
+  rules: c.rules.map((r) => ({
+    route: r.route,
+    scope: r.scope,
+    threshold: r.threshold,
+    ttl_s: r.ttlSeconds,
+  })),
+});
+
+async function readCache(db: Queryable, teamId: string, forUpdate = false): Promise<CachePolicy> {
+  const settings = await cachePolicyRepository.getSettings(db, teamId, forUpdate);
+  return { ...settings, rules: await cachePolicyRepository.listRules(db, teamId) };
+}
 
 export interface CreateTeamInput {
   name: string;
@@ -173,5 +194,84 @@ export class TeamsService {
     });
     await this.publisher.publish({ type: 'team.updated', teamId: id });
     return team;
+  }
+
+  /** A team's cache policy (§9.1): defaults and per-route rules. */
+  async getCache(id: string): Promise<CachePolicy> {
+    const team = await teamsRepository.findById(this.pool, id);
+    if (!team) throw Errors.notFound('Team not found.', 'team_not_found');
+    return readCache(this.pool, id);
+  }
+
+  /** Changes the team defaults given. */
+  updateCache(id: string, changes: Partial<CacheSettings>, actor: string): Promise<CachePolicy> {
+    return this.changeCache(id, actor, 'cache.update', async (db) => {
+      await cachePolicyRepository.updateSettings(db, id, changes);
+    });
+  }
+
+  /** Creates or replaces one route's rule (route '*' = every other route). */
+  putCacheRule(id: string, rule: CacheRule, actor: string): Promise<CachePolicy> {
+    return this.changeCache(id, actor, 'cache.rule.put', async (db) => {
+      await cachePolicyRepository.putRule(db, id, rule);
+    });
+  }
+
+  /** Removes one route's rule: the route falls back to '*', or is not cached. */
+  deleteCacheRule(id: string, route: string, actor: string): Promise<CachePolicy> {
+    return this.changeCache(id, actor, 'cache.rule.delete', async (db) => {
+      if (!(await cachePolicyRepository.deleteRule(db, id, route))) {
+        throw Errors.notFound(`No cache rule for route "${route}".`, 'cache_rule_not_found');
+      }
+    });
+  }
+
+  /**
+   * Deletes every cached answer of the team. The policy version moves too,
+   * so the exact-match copies in Redis (which this service does not reach)
+   * become unreachable at once and expire on their own.
+   */
+  async purgeCache(id: string, actor: string): Promise<{ deleted: number }> {
+    let deleted = 0;
+    await this.changeCache(id, actor, 'cache.purge', async (db) => {
+      deleted = await cachePolicyRepository.purgeEntries(db, id);
+      return { purged_entries: deleted };
+    });
+    return { deleted };
+  }
+
+  /**
+   * Every cache change: one transaction with its audit entry, a new policy
+   * version (so no answer cached under the old policy is served again; §9.6),
+   * then team.updated, so every gateway re-reads the policy.
+   */
+  private async changeCache(
+    id: string,
+    actor: string,
+    action: string,
+    /** May return extra facts for the audit entry's `after`. */
+    change: (db: Queryable) => Promise<Record<string, unknown> | void>,
+  ): Promise<CachePolicy> {
+    const after = await withTransaction(this.pool, async (db) => {
+      const team = await teamsRepository.findByIdForUpdate(db, id);
+      if (!team) throw Errors.notFound('Team not found.', 'team_not_found');
+      await policiesRepository.ensureTeamPolicy(db, id);
+      const before = await readCache(db, id, true);
+      const facts = await change(db);
+      await cachePolicyRepository.newVersion(db, id);
+      const now = await readCache(db, id);
+      await writeAudit(db, {
+        actor,
+        teamId: id,
+        action,
+        entity: 'team_policy',
+        entityId: id,
+        before: toCacheDto(before),
+        after: { ...toCacheDto(now), ...facts },
+      });
+      return now;
+    });
+    await this.publisher.publish({ type: 'team.updated', teamId: id });
+    return after;
   }
 }

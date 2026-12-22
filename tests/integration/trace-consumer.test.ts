@@ -442,6 +442,7 @@ describe.skipIf(!hasInfra)('trace consumer (real Redis + Postgres)', () => {
         partitionsCreated: 9, // 3 tables x (15, 16, 17 June)
         partitionsDropped: 3, // 3 tables x 10 May
         rollupsDeleted: 1, // 16 March; 18 March is within 90 days
+        cacheEntriesDeleted: 0, // nothing expires before 1999
       });
       const parts = await client.query<{ relname: string }>(
         `SELECT relname FROM pg_class WHERE relname ~ '^traces_1999' AND relkind = 'r' ORDER BY 1`,
@@ -462,6 +463,7 @@ describe.skipIf(!hasInfra)('trace consumer (real Redis + Postgres)', () => {
         partitionsCreated: 0,
         partitionsDropped: 0,
         rollupsDeleted: 0,
+        cacheEntriesDeleted: 0,
       });
     } finally {
       await client.query('ROLLBACK');

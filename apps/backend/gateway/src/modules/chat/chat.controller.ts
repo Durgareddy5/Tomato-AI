@@ -1,12 +1,17 @@
-import { newCompletionId } from '@tomato/core';
+import { Errors, newCompletionId, resolveCacheRule } from '@tomato/core';
 import type { Logger } from '@tomato/observability';
 import {
   ProviderError,
   UpstreamAbortedError,
   type CallContext,
   type ChatCompletionChunk,
+  type ChatRequest,
+  type Usage,
 } from '@tomato/providers';
 import type { Request, Response } from 'express';
+import type { StoredAnswer } from '../../cache/cache-store';
+import type { EmbeddingService } from '../../cache/embedding-service';
+import { SemanticCache, type WritePlan } from '../../cache/semantic-cache';
 import { toClientError } from '../../common/middlewares/error-handler';
 import type { RequestContext } from '../../common/middlewares/request-context';
 import { Guardrails, previewOf } from '../../guardrails/guardrails';
@@ -15,14 +20,21 @@ import { restoreCompletion } from '../../guardrails/pii/pii-guard';
 import { StreamRestorer } from '../../guardrails/pii/stream-restorer';
 import { formatAttempts } from '../../resilience/failover';
 import { SseWriter } from '../../streaming/sse-writer';
+import { cacheHeaders, cachedChunks, cachedCompletion } from './cached-answer';
 import { parseRoutingHeaders, type RoutingHeaderOptions } from './chat.headers';
 import type { ChatService, RepairResult, Served } from './chat.service';
 import { validateChatRequest } from './chat.validator';
 import { detectTruncation, StreamRecorder, toolArgumentsOf } from './truncation';
 
+/** The semantic cache and the embeddings it shares with the topic check (§8.3, §9). */
+export interface ChatCacheDeps {
+  cache?: SemanticCache;
+  embeddings?: EmbeddingService;
+}
+
 /**
- * HTTP side of POST /v1/chat/completions: parse, guardrails in, call the
- * service, guardrails out, write the response (§5).
+ * HTTP side of POST /v1/chat/completions: parse, guardrails in, the cache,
+ * call the service, guardrails out, write the response (§5).
  */
 export class ChatController {
   constructor(
@@ -30,6 +42,7 @@ export class ChatController {
     private readonly logger: Logger,
     private readonly routingOptions: RoutingHeaderOptions,
     private readonly guardrails: Guardrails,
+    private readonly cacheDeps: ChatCacheDeps = {},
   ) {}
 
   create = async (req: Request, res: Response): Promise<void> => {
@@ -40,11 +53,25 @@ export class ChatController {
     let t = performance.now();
     const body = validateChatRequest(req.body);
     const routing = parseRoutingHeaders(req, this.routingOptions);
+    // The end user (user-scope cache entries, §9.1): checked with the other headers.
+    const endUser = endUserOf(body, req);
     ctx.timings.validate = performance.now() - t;
+
+    // One embedding per request at most, shared by the topic check and the cache.
+    const embedding = this.cacheDeps.embeddings?.forRequest(
+      ctx.billing,
+      ctx.abort.signal,
+      ctx.timings,
+    );
 
     // Stage 6 (§5): blocked topics, then PII. `upstream` is what providers see.
     t = performance.now();
-    const { request: upstream, session } = await this.guardrails.inbound(body, auth, ctx);
+    const { request: upstream, session } = await this.guardrails.inbound(
+      body,
+      auth,
+      ctx,
+      embedding,
+    );
     ctx.timings.guardrails_in = performance.now() - t;
     const storePrompts = auth.guardrails.storePrompts;
     const schema = Guardrails.schemaOf(body);
@@ -56,6 +83,45 @@ export class ChatController {
       completionId: newCompletionId(),
       created: Math.floor(Date.now() / 1000),
     };
+
+    // Stage 7 (§5, §9): the semantic cache. A hit never reaches a provider.
+    const clientCache = cacheControlOf(req);
+    const cache = this.cacheDeps.cache;
+    let plan: WritePlan | undefined;
+    if (cache) {
+      const policy = this.service.policyFor(auth.teamId, routing.route);
+      const pii = ctx.outcome.guardrails?.pii;
+      const found = await cache.lookup(
+        {
+          request: upstream,
+          rule: resolveCacheRule(auth.cache, routing.route),
+          teamEnabled: auth.cache.enabled,
+          teamId: auth.teamId,
+          teamVersion: auth.cache.version,
+          policy,
+          userId: endUser,
+          clientOptOut: clientCache.noCache || clientCache.noStore,
+          piiFound: pii !== undefined && Object.values(pii.found).some((n) => (n ?? 0) > 0),
+          embedding,
+        },
+        ctx.timings,
+      );
+      ctx.outcome.cache = found.trace;
+      if (found.kind === 'hit') {
+        await this.sendCached(
+          res,
+          body,
+          found.answer,
+          call,
+          ctx,
+          routing.route,
+          schema,
+          storePrompts,
+        );
+        return;
+      }
+      if (found.kind === 'miss') plan = found.plan;
+    }
 
     if (!body.stream) {
       const served = await this.service.complete(upstream, call, ctx, routing);
@@ -90,10 +156,24 @@ export class ChatController {
       if (storePrompts) setResponsePreview(ctx, raw.choices[0]?.message.content ?? '');
 
       const checked = ctx.outcome.guardrails?.schema;
+      const choice = raw.choices[0];
+      if (plan && cache) {
+        // Stage 11 (§5, §9.5): decided now (it goes into the trace), stored after the response.
+        this.storeAnswer(ctx, cache, plan, served.spec, {
+          content: choice?.message.content ?? null,
+          finishReason: choice?.finish_reason,
+          truncated: truncated !== undefined,
+          toolCalls: (choice?.message.tool_calls?.length ?? 0) > 0,
+          schemaOk: !checked || checked.result === 'valid' || checked.result === 'repaired',
+          clientNoStore: clientCache.noStore,
+          usage: raw.usage,
+        });
+      }
       res
         .set({
           ...responseHeaders(served, droppedParams),
           ...guardrailHeaders(ctx),
+          ...cacheHeaders(ctx.outcome.cache),
           ...(truncated && { 'x-tomato-truncated': truncated }),
           ...(checked && { 'x-tomato-schema': checked.result }),
         })
@@ -106,7 +186,11 @@ export class ChatController {
     const served = await this.service.startStream(upstream, call, ctx, routing);
     const { spec, stream, iterator, first } = served.value;
     const writer = new SseWriter(res, {
-      headers: { ...responseHeaders(served, stream.droppedParams), ...guardrailHeaders(ctx) },
+      headers: {
+        ...responseHeaders(served, stream.droppedParams),
+        ...guardrailHeaders(ctx),
+        ...cacheHeaders(ctx.outcome.cache),
+      },
     });
     writer.start();
     // What the model produced (tokens, not values): the estimate if the
@@ -181,10 +265,102 @@ export class ChatController {
         // A stream's answer is already with the client: it can be flagged, not repaired.
         this.setSchema(ctx, result, result === 'invalid' ? 'not_possible' : 'none');
       }
+      if (plan && cache && finished && !ctx.outcome.streamFailed) {
+        const result = ctx.outcome.guardrails?.schema?.result;
+        this.storeAnswer(ctx, cache, plan, spec, {
+          content: recorder.content(),
+          finishReason: stream.finishReason,
+          truncated: truncated !== undefined,
+          toolCalls: recorder.toolArguments().length > 0,
+          schemaOk: !schema || result === 'valid',
+          clientNoStore: clientCache.noStore,
+          usage: stream.usage,
+        });
+      }
       if (storePrompts) setResponsePreview(ctx, recorder.text());
       await iterator.return?.(); // releases the upstream socket if we stopped early
     }
   };
+
+  /**
+   * A cache hit (§9): the stored answer in the normal shape, as JSON or as a
+   * stream. No provider, no reservation; the only charge is the embedding,
+   * if one was made.
+   */
+  private async sendCached(
+    res: Response,
+    body: ChatRequest,
+    answer: StoredAnswer,
+    call: CallContext,
+    ctx: RequestContext,
+    route: string | undefined,
+    schema: Record<string, unknown> | undefined,
+    storePrompts: boolean,
+  ): Promise<void> {
+    Object.assign(ctx.outcome, {
+      requestedModel: body.model,
+      stream: body.stream === true,
+      finishReason: 'stop',
+      ...(route && { route }),
+    });
+    // The entry was valid when stored and the schema is part of its key: checked anyway.
+    if (schema) this.setSchema(ctx, this.guardrails.check(schema, answer.content).result, 'none');
+    if (storePrompts) setResponsePreview(ctx, answer.content);
+    const checked = ctx.outcome.guardrails?.schema;
+    const headers = {
+      ...cacheHeaders(ctx.outcome.cache),
+      'x-tomato-model': answer.model,
+      ...guardrailHeaders(ctx),
+      ...(checked && !body.stream && { 'x-tomato-schema': checked.result }),
+    };
+
+    if (!body.stream) {
+      res.set(headers).json(cachedCompletion(answer, call));
+      ctx.timings.overhead = ctx.elapsed();
+      return;
+    }
+    const writer = new SseWriter(res, { headers });
+    writer.start();
+    for (const chunk of cachedChunks(answer, call, body.stream_options?.include_usage === true)) {
+      if (writer.closed) {
+        writer.end();
+        return;
+      }
+      await writer.send(chunk);
+      if (ctx.timings.gateway_ttft === undefined) {
+        ctx.timings.gateway_ttft = ctx.elapsed();
+        ctx.timings.overhead_ttft = ctx.timings.gateway_ttft;
+      }
+    }
+    writer.done();
+  }
+
+  /**
+   * After a miss (§9.5): whether the answer may be stored goes into the
+   * trace now; the write itself happens in the background.
+   */
+  private storeAnswer(
+    ctx: RequestContext,
+    cache: SemanticCache,
+    plan: WritePlan,
+    spec: { provider: string; id: string },
+    answer: Parameters<typeof SemanticCache.rejectionOf>[0] & { usage: Usage | undefined },
+  ): void {
+    const reason = SemanticCache.rejectionOf(answer);
+    ctx.outcome.cache = {
+      ...(ctx.outcome.cache ?? { decision: 'miss' }),
+      ...(reason
+        ? { write: 'rejected' as const, writeReason: reason }
+        : { write: 'stored' as const }),
+    };
+    if (reason || answer.content === null) return;
+    cache.store(plan, {
+      content: answer.content,
+      provider: spec.provider,
+      model: spec.id,
+      completionTokens: visibleTokens(answer.usage, answer.content),
+    });
+  }
 
   /** The check, unless the output cap cut the answer: then it is truncated, not broken (§7.2). */
   private schemaResult(
@@ -203,6 +379,41 @@ export class ChatController {
   ): void {
     ctx.outcome.guardrails = { ...ctx.outcome.guardrails, schema: { result, repair } };
   }
+}
+
+/** Cache-Control: no-cache (do not serve from the cache) and no-store (do not keep the answer). */
+function cacheControlOf(req: Request): { noCache: boolean; noStore: boolean } {
+  const value = (req.get('cache-control') ?? '').toLowerCase();
+  return { noCache: /\bno-cache\b/.test(value), noStore: /\bno-store\b/.test(value) };
+}
+
+/** The end user for `user`-scoped caching: OpenAI `user`, else X-Tomato-User (§9.1). */
+function endUserOf(body: ChatRequest, req: Request): string | undefined {
+  const fromBody = body.user?.trim();
+  if (fromBody) return fromBody;
+  const header = req.get('x-tomato-user')?.trim();
+  if (!header) return undefined;
+  if (header.length > 256) {
+    throw Errors.invalidRequest(
+      'X-Tomato-User must be at most 256 characters.',
+      'X-Tomato-User',
+      'invalid_header',
+    );
+  }
+  return header;
+}
+
+/**
+ * Tokens of the visible answer: a client whose output cap is below this
+ * gets no hit. Reasoning is not part of what is served. Without usage, the
+ * UTF-8 bytes (never fewer than the tokens).
+ */
+function visibleTokens(usage: Usage | undefined, content: string): number {
+  const completion = usage?.completion_tokens;
+  if (completion === undefined || !Number.isSafeInteger(completion) || completion < 0) {
+    return Buffer.byteLength(content, 'utf8');
+  }
+  return Math.max(0, completion - (usage?.completion_tokens_details?.reasoning_tokens ?? 0));
 }
 
 /** What the guardrails did, for the client: present only when PII was found. */

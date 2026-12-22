@@ -27,6 +27,9 @@ export interface PriceVersion {
 
 export type PriceLoader = () => Promise<PriceVersion[]>;
 
+/** A chat model or the embedding model: prices are looked up by provider and id. */
+export type PricedSpec = Pick<ModelSpec, 'provider' | 'id'>;
+
 export class PricingStore {
   private byModel = new Map<string, PriceVersion[]>();
 
@@ -39,7 +42,7 @@ export class PricingStore {
    * Loads every version and fails startup if a routable model has no price
    * in force: serving it would make a charge impossible to compute.
    */
-  async init(models: readonly ModelSpec[], nowMs: number): Promise<void> {
+  async init(models: readonly PricedSpec[], nowMs: number): Promise<void> {
     const next = new Map<string, PriceVersion[]>();
     for (const v of await this.load()) {
       const key = `${v.provider}:${v.model}`;
@@ -56,13 +59,13 @@ export class PricingStore {
   }
 
   /** The version in force at `atMs`: fromMs <= at < toMs. */
-  priceAt(spec: ModelSpec, atMs: number): PriceVersion {
+  priceAt(spec: PricedSpec, atMs: number): PriceVersion {
     const version = this.find(spec, atMs);
     if (!version) throw new Error(`No price in force for ${spec.provider}/${spec.id}`);
     return version;
   }
 
-  private find(spec: ModelSpec, atMs: number): PriceVersion | undefined {
+  private find(spec: PricedSpec, atMs: number): PriceVersion | undefined {
     return this.byModel
       .get(`${spec.provider}:${spec.id}`)
       ?.find((v) => (v.fromMs === null || v.fromMs <= atMs) && (v.toMs === null || atMs < v.toMs));

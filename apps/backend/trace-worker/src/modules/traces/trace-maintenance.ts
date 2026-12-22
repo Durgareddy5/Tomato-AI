@@ -23,6 +23,8 @@ export interface MaintenanceResult {
   partitionsCreated: number;
   partitionsDropped: number;
   rollupsDeleted: number;
+  /** Semantic-cache entries past their expiry (§9.6). */
+  cacheEntriesDeleted: number;
 }
 
 /**
@@ -36,6 +38,8 @@ export interface MaintenanceResult {
  *    outage). Rechecked, not taken from memory, in case one was dropped.
  * 2. Retention: whole days before the window are dropped (instant).
  * 3. Rollups older than their retention, deleted in small batches.
+ * 4. Expired semantic-cache entries (never served: every read checks
+ *    expires_at), deleted in small batches too.
  */
 export class TraceMaintenance {
   private readonly now: () => number;
@@ -57,20 +61,31 @@ export class TraceMaintenance {
       .then((r) => r.rows[0]!.n);
     this.o.partitions.forgetBefore(oldest);
 
-    const rollupCutoff = new Date(now - this.o.rollupRetentionDays * DAY_MS);
-    let rollupsDeleted = 0;
-    for (;;) {
-      const result = await this.o.db.query(
-        `DELETE FROM obs.metrics_rollup_1m
-          WHERE ctid = ANY (ARRAY(SELECT ctid FROM obs.metrics_rollup_1m
-                                   WHERE minute < $1 LIMIT $2))`,
-        [rollupCutoff, ROLLUP_DELETE_BATCH],
-      );
-      rollupsDeleted += result.rowCount ?? 0;
-      if ((result.rowCount ?? 0) < ROLLUP_DELETE_BATCH) break;
-    }
+    const rollupsDeleted = await this.deleteInBatches(
+      `DELETE FROM obs.metrics_rollup_1m
+        WHERE ctid = ANY (ARRAY(SELECT ctid FROM obs.metrics_rollup_1m
+                                 WHERE minute < $1 LIMIT $2))`,
+      new Date(now - this.o.rollupRetentionDays * DAY_MS),
+    );
 
-    return { partitionsCreated, partitionsDropped, rollupsDeleted };
+    const cacheEntriesDeleted = await this.deleteInBatches(
+      `DELETE FROM platform.semantic_cache
+        WHERE id = ANY (ARRAY(SELECT id FROM platform.semantic_cache
+                               WHERE expires_at <= $1 LIMIT $2))`,
+      new Date(now),
+    );
+
+    return { partitionsCreated, partitionsDropped, rollupsDeleted, cacheEntriesDeleted };
+  }
+
+  /** `sql` deletes at most $2 rows older than $1; repeated until a batch comes back short. */
+  private async deleteInBatches(sql: string, cutoff: Date): Promise<number> {
+    let deleted = 0;
+    for (;;) {
+      const result = await this.o.db.query(sql, [cutoff, ROLLUP_DELETE_BATCH]);
+      deleted += result.rowCount ?? 0;
+      if ((result.rowCount ?? 0) < ROLLUP_DELETE_BATCH) return deleted;
+    }
   }
 
   /** Every `everyMs` until `signal` aborts. A failed run is logged; the next one retries. */
@@ -79,7 +94,11 @@ export class TraceMaintenance {
       try {
         const result = await this.runOnce();
         const changed =
-          result.partitionsCreated + result.partitionsDropped + result.rollupsDeleted > 0;
+          result.partitionsCreated +
+            result.partitionsDropped +
+            result.rollupsDeleted +
+            result.cacheEntriesDeleted >
+          0;
         this.o.logger[changed ? 'info' : 'debug'](result, 'trace maintenance done');
       } catch (error) {
         this.o.logger.error({ err: error }, 'trace maintenance failed; retrying next round');

@@ -1,5 +1,6 @@
 import { Errors, TRACE_PREVIEW_CHARS, type RepairOutcome, type SchemaResult } from '@tomato/core';
-import type { ChatRequest } from '@tomato/providers';
+import { cosine, type ChatRequest } from '@tomato/providers';
+import type { RequestEmbedding } from '../cache/embedding-service';
 import type { RequestContext } from '../common/middlewares/request-context';
 import type { AuthContext } from '../modules/auth/auth.model';
 import { JsonOutputValidator, type SchemaCheck } from './json-schema/json-output';
@@ -21,8 +22,26 @@ export interface GuardrailOutcome {
     restored: PiiCounts;
   };
   blockedTopic?: string;
+  /** How the topic was found: its words (phrase) or its meaning (semantic). */
+  blockedBy?: 'phrase' | 'semantic';
+  /** Teams with topics: whether the embedding check ran (§8.3). */
+  topicCheck?: 'semantic' | 'phrase_only';
+  /** The highest similarity to any of the team's topics. */
+  topicSimilarity?: number;
   schema?: { result: SchemaResult; repair: RepairOutcome };
 }
+
+export interface GuardrailsOptions {
+  /** Similarity to a blocked topic that blocks a request (§8.3). */
+  topicThreshold?: number;
+}
+
+/**
+ * Measured with gemini-embedding-2 (768, sentence-similarity task),
+ * 2026-12-22: questions about a topic scored 0.82–0.88 against it, unrelated
+ * questions at most 0.75. Between the two, nearer the unrelated side.
+ */
+export const DEFAULT_TOPIC_THRESHOLD = 0.8;
 
 export interface Inbound {
   /** What goes upstream: PII tokenized or masked. */
@@ -38,21 +57,49 @@ export interface Inbound {
  */
 export class Guardrails {
   readonly json = new JsonOutputValidator();
+  private readonly topicThreshold: number;
 
-  constructor(private readonly pii: PiiGuard) {}
+  constructor(
+    private readonly pii: PiiGuard,
+    options: GuardrailsOptions = {},
+  ) {
+    this.topicThreshold = options.topicThreshold ?? DEFAULT_TOPIC_THRESHOLD;
+  }
 
-  async inbound(req: ChatRequest, auth: AuthContext, ctx: RequestContext): Promise<Inbound> {
+  /**
+   * `embedding`: the request's shared embedding (the cache reuses it). Without
+   * one, or when it fails, only phrases are checked (recorded as phrase_only).
+   */
+  async inbound(
+    req: ChatRequest,
+    auth: AuthContext,
+    ctx: RequestContext,
+    embedding?: RequestEmbedding,
+  ): Promise<Inbound> {
     const policy = auth.guardrails;
     const outcome: GuardrailOutcome = {};
     ctx.outcome.guardrails = outcome;
 
-    const topic = blockedTopicOf(req, policy.blockedTopics);
-    if (topic) {
+    const block = (topic: string, by: 'phrase' | 'semantic'): never => {
       outcome.blockedTopic = topic;
+      outcome.blockedBy = by;
       if (policy.storePrompts) ctx.previews = { prompt: previewOf(lastUserText(req)) };
       throw Errors.contentPolicyViolation(
         `This request mentions a topic your team has blocked: "${topic}".`,
       );
+    };
+
+    const topic = blockedTopicOf(req, policy.blockedTopics);
+    if (topic) block(topic, 'phrase');
+    if (policy.blockedTopics.length > 0) {
+      const near = await this.nearestTopic(req, policy.blockedTopics, embedding);
+      if (near) {
+        outcome.topicCheck = 'semantic';
+        outcome.topicSimilarity = Math.round(near.similarity * 10_000) / 10_000;
+        if (near.similarity >= this.topicThreshold) block(near.topic, 'semantic');
+      } else {
+        outcome.topicCheck = 'phrase_only';
+      }
     }
 
     const scope = vaultScope(ctx);
@@ -65,6 +112,28 @@ export class Guardrails {
     outcome.pii = { ...report, scope, restored: session.restored };
     if (policy.storePrompts) ctx.previews = { prompt: previewOf(lastUserText(request)) };
     return { request, session };
+  }
+
+  /**
+   * The topic nearest in meaning to the user's last message, or undefined if
+   * no embedding could be had. The text is masked first: an embedding call
+   * goes to a provider, and raw PII never does (§8.2).
+   */
+  private async nearestTopic(
+    req: ChatRequest,
+    topics: readonly string[],
+    embedding: RequestEmbedding | undefined,
+  ): Promise<{ topic: string; similarity: number } | undefined> {
+    const text = maskPii(lastUserText(req));
+    if (!embedding || text.trim() === '') return undefined;
+    const result = await embedding.get(text, topics);
+    if (!result.ok) return undefined;
+    let best: { topic: string; similarity: number } | undefined;
+    result.topics.forEach((vector, i) => {
+      const similarity = cosine(result.query, vector);
+      if (!best || similarity > best.similarity) best = { topic: topics[i]!, similarity };
+    });
+    return best;
   }
 
   /** The response format's schema, when the client asked for json_schema with one. */

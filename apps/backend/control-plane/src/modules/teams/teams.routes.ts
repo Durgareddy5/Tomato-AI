@@ -12,6 +12,11 @@ export function teamsRoutes(controller: TeamsController, requireAdmin: RequestHa
   router.patch('/teams/:id', requireAdmin, controller.update);
   router.get('/teams/:id/guardrails', requireAdmin, controller.getGuardrails);
   router.patch('/teams/:id/guardrails', requireAdmin, controller.updateGuardrails);
+  router.get('/teams/:id/cache', requireAdmin, controller.getCache);
+  router.patch('/teams/:id/cache', requireAdmin, controller.updateCache);
+  router.put('/teams/:id/cache/rules/:route', requireAdmin, controller.putCacheRule);
+  router.delete('/teams/:id/cache/rules/:route', requireAdmin, controller.deleteCacheRule);
+  router.post('/teams/:id/cache/purge', requireAdmin, controller.purgeCache);
   router.post('/teams/:id/keys', requireAdmin, controller.createKey);
   router.post('/keys/:id/revoke', requireAdmin, controller.revokeKey);
   return router;

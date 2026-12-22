@@ -104,6 +104,40 @@ describe('rows', () => {
     });
   });
 
+  it('cache, topic check and embedding columns (§9, §8.3)', () => {
+    const row = traceRow(
+      event({
+        cache: {
+          decision: 'miss',
+          semantic: 'searched',
+          similarity: 0.9312,
+          write: 'rejected',
+          writeReason: 'entities',
+        },
+        guardrails: { piiMode: 'restore', topicCheck: 'semantic', topicSimilarity: 0.41 },
+        embedding: { tokens: 12, costInr: '0.0000221647680000' },
+      }),
+    );
+    const byColumn = Object.fromEntries(TRACE_COLUMN_NAMES.map((c, i) => [c, row[i]]));
+    expect(byColumn).toMatchObject({
+      cache_decision: 'miss',
+      cache_reason: null,
+      cache_layer: null,
+      cache_similarity: 0.9312,
+      cache_semantic: 'searched',
+      cache_write: 'rejected',
+      cache_write_reason: 'entities',
+      topic_check: 'semantic',
+      topic_similarity: 0.41,
+      embedding_tokens: 12,
+      embedding_cost_inr: '0.0000221647680000',
+    });
+    const plain = Object.fromEntries(TRACE_COLUMN_NAMES.map((c, i) => [c, traceRow(event())[i]]));
+    for (const c of ['cache_decision', 'topic_check', 'embedding_tokens', 'embedding_cost_inr']) {
+      expect(plain[c]).toBeNull();
+    }
+  });
+
   it('a 401 has no team, usage or routing: NULLs, never undefined', () => {
     const row = traceRow(
       event({
@@ -275,6 +309,27 @@ describe('rollups', () => {
     const row = Object.fromEntries(ROLLUP_COLUMN_NAMES.map((c, i) => [c, rollupRow(r!)[i]]));
     expect(row.cost_inr).toBe('1.5000000000000003');
     expect(rollupRow(r!)).toHaveLength(ROLLUP_COLUMN_NAMES.length);
+  });
+
+  it('cache hits and misses are counted (bypasses are not); embedding ₹ is added to cost', () => {
+    const [r] = buildRollups([
+      event({ requestId: 'h1', cache: { decision: 'hit', layer: 'exact' }, usage: undefined }),
+      event({
+        requestId: 'h2',
+        cache: { decision: 'hit', layer: 'semantic', similarity: 0.97 },
+        usage: undefined,
+        embedding: { tokens: 10, costInr: '0.25' },
+      }),
+      event({ requestId: 'm1', cache: { decision: 'miss', semantic: 'searched' } }),
+      event({ requestId: 'b1', cache: { decision: 'bypass', reason: 'not_enabled' } }),
+      event({ requestId: 'none' }),
+    ]);
+    expect(r).toMatchObject({ requests: 5, cacheHits: 2, cacheMisses: 1 });
+    const row = Object.fromEntries(ROLLUP_COLUMN_NAMES.map((c, i) => [c, rollupRow(r!)[i]]));
+    expect(row.cache_hits).toBe(2);
+    expect(row.cache_misses).toBe(1);
+    // three charged requests (3 x 1e-16) plus one embedding (0.25)
+    expect(row.cost_inr).toBe('0.2500000000000003');
   });
 
   it('rows come out in key order, whatever the input order (same lock order in every worker)', () => {

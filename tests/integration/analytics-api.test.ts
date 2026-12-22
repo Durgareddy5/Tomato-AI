@@ -281,6 +281,7 @@ describe.skipIf(!hasInfra)('analytics API (real Postgres + Redis)', () => {
         fallback_rate: 0.3333,
         streams: 1,
         tokens: { prompt: 40, completion: 80 },
+        cache: { hits: 0, misses: 0, hit_rate: null }, // no cacheable traffic in the seed
         latency_ms: { avg: 250 }, // successes only: (100+200+300+400)/4
       });
       // Nearest rank on the merged buckets: p50 is the 2nd of 4 (200), p95 the 4th (400).

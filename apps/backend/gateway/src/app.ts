@@ -6,6 +6,8 @@ import { admission } from './billing/admission.middleware';
 import type { LedgerFallback } from './billing/billing-session';
 import type { BudgetStore } from './billing/budget-store';
 import { LocalRateLimiter } from './billing/local-rate-limiter';
+import type { EmbeddingService } from './cache/embedding-service';
+import type { SemanticCache } from './cache/semantic-cache';
 import { errorHandler, notFound } from './common/middlewares/error-handler';
 import { requestContext } from './common/middlewares/request-context';
 import type { Guardrails } from './guardrails/guardrails';
@@ -47,6 +49,10 @@ export interface GatewayDeps {
   piiGuard: PiiGuard;
   /** Which traces keep content previews (§10.5); none = no previews. */
   previewSampler?: PreviewSampler;
+  /** The semantic cache (§9); none = no caching. */
+  cache?: SemanticCache;
+  /** Embeddings for the cache and the topic check; none = phrase-only topics, no semantic layer. */
+  embeddings?: EmbeddingService;
 }
 
 /**
@@ -105,7 +111,10 @@ export function createApp(deps: GatewayDeps): Express {
   v1.use(express.json({ limit: '1mb' }));
   v1.use(
     chatRoutes(
-      new ChatController(deps.chatService, deps.logger, deps.routingHeaders, deps.guardrails),
+      new ChatController(deps.chatService, deps.logger, deps.routingHeaders, deps.guardrails, {
+        ...(deps.cache && { cache: deps.cache }),
+        ...(deps.embeddings && { embeddings: deps.embeddings }),
+      }),
       auth,
       admission({
         store: deps.budgetStore,

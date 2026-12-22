@@ -47,6 +47,8 @@ const sums = (over: Partial<RollupSums> = {}): RollupSums => ({
   prompt_tokens: '0',
   completion_tokens: '0',
   latency_sum_ms: null,
+  cache_hits: '0',
+  cache_misses: '0',
   latency_hist: null,
   ttft_hist: null,
   overhead_hist: null,
@@ -91,6 +93,19 @@ describe('metrics', () => {
       client_aborted: 10,
     });
     expect(m.latency_ms.avg).toBe(200); // over the 170 successes
+  });
+
+  it('cache hit rate: hits over hits + misses; null without cacheable traffic', () => {
+    expect(toMetrics(sums({ requests: '10', cache_hits: '3', cache_misses: '1' })).cache).toEqual({
+      hits: 3,
+      misses: 1,
+      hit_rate: 0.75,
+    });
+    expect(toMetrics(sums({ requests: '10' })).cache).toEqual({
+      hits: 0,
+      misses: 0,
+      hit_rate: null,
+    });
   });
 
   it('percentiles come from the merged histogram, within its 9.05% error', () => {

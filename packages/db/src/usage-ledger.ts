@@ -1,4 +1,10 @@
-import { formatDecimal, MICRO_INR_SCALE, newId, type UsageEvent } from '@tomato/core';
+import {
+  formatDecimal,
+  MICRO_INR_SCALE,
+  newId,
+  type UsageCharge,
+  type UsageEvent,
+} from '@tomato/core';
 import type { Queryable } from './postgres';
 
 /**
@@ -79,38 +85,50 @@ export async function writeUsageEvent(db: Queryable, event: UsageEvent): Promise
           ],
         );
       }
-      const c = event.charge;
-      if (!c) return;
-      await db.query(
-        `INSERT INTO platform.usage_ledger
-           (id, request_id, team_id, key_id, kind, provider, model, pricing_id, usd_inr_rate,
-            prompt_tokens, cached_tokens, completion_tokens, reasoning_tokens,
-            cost_usd, cost_inr, usage_estimated, created_at)
-         VALUES ($1, $2, $3, $4, 'charge', $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-         ON CONFLICT (request_id, kind) WHERE kind <> 'adjustment' DO NOTHING`,
-        [
-          newId(),
-          event.requestId,
-          event.teamId,
-          event.keyId,
-          c.provider,
-          c.model,
-          c.pricingId,
-          c.usdInrRate,
-          c.promptTokens,
-          c.cachedTokens,
-          c.completionTokens,
-          c.reasoningTokens,
-          c.costUsd,
-          c.costInr,
-          c.estimated,
-          // created_at = admission time: the charge belongs to the period it was admitted in.
-          new Date(event.requestAtMs),
-        ],
-      );
+      // created_at = admission time: the charge belongs to the period it was admitted in.
+      const at = new Date(event.requestAtMs);
+      if (event.charge) await insertCharge(db, event, 'charge', event.charge, at);
+      if (event.embedding) await insertCharge(db, event, 'embedding', event.embedding, at);
       return;
     }
   }
+}
+
+/** One ledger row; a second insert of the same (request, kind) changes nothing. */
+async function insertCharge(
+  db: Queryable,
+  event: Extract<UsageEvent, { type: 'settle' }>,
+  kind: 'charge' | 'embedding',
+  c: UsageCharge,
+  at: Date,
+): Promise<void> {
+  await db.query(
+    `INSERT INTO platform.usage_ledger
+       (id, request_id, team_id, key_id, kind, provider, model, pricing_id, usd_inr_rate,
+        prompt_tokens, cached_tokens, completion_tokens, reasoning_tokens,
+        cost_usd, cost_inr, usage_estimated, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+     ON CONFLICT (request_id, kind) WHERE kind <> 'adjustment' DO NOTHING`,
+    [
+      newId(),
+      event.requestId,
+      event.teamId,
+      event.keyId,
+      kind,
+      c.provider,
+      c.model,
+      c.pricingId,
+      c.usdInrRate,
+      c.promptTokens,
+      c.cachedTokens,
+      c.completionTokens,
+      c.reasoningTokens,
+      c.costUsd,
+      c.costInr,
+      c.estimated,
+      at,
+    ],
+  );
 }
 
 /** Micro-rupees (an integer string) -> exact rupees, e.g. '2669' -> '0.002669'. */
