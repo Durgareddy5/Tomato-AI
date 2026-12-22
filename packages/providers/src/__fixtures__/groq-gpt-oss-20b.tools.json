@@ -1,0 +1,38 @@
+{
+  "id": "chatcmpl-62d7bcc4-0046-4507-a176-230f0f09bdff",
+  "object": "chat.completion",
+  "created": 1797903581,
+  "model": "openai/gpt-oss-20b",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "reasoning": "We need to call a function get_order_details with order_id \"TMT-1042\". Use tool.",
+        "tool_calls": [
+          {
+            "id": "fc_132d9373-7a41-4b2e-bd2e-9feaa6af5d2f",
+            "type": "function",
+            "function": { "name": "get_order_details", "arguments": "{\"order_id\":\"TMT-1042\"}" }
+          }
+        ]
+      },
+      "logprobs": null,
+      "finish_reason": "tool_calls"
+    }
+  ],
+  "usage": {
+    "queue_time": 0.315714452,
+    "prompt_tokens": 132,
+    "prompt_time": 0.006367995,
+    "completion_tokens": 52,
+    "completion_time": 0.053664499,
+    "total_tokens": 184,
+    "total_time": 0.060032494,
+    "completion_tokens_details": { "reasoning_tokens": 23 }
+  },
+  "usage_breakdown": null,
+  "system_fingerprint": "fp_feb9b278f1",
+  "x_groq": { "id": "req_01madpezq0eykts2wfmdxqp8n4", "seed": 1494734649 },
+  "service_tier": "on_demand"
+}

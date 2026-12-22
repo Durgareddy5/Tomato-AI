@@ -1,0 +1,8 @@
+data: {"choices":[{"delta":{"content":"Your refund","role":"assistant"},"index":0}],"created":1797903582,"id":"3dQpa6TJO5Sk694Pv5-D6Ao","model":"gemini-3.1-flash-lite","object":"chat.completion.chunk","usage":{"completion_tokens":2,"prompt_tokens":11,"total_tokens":13}}
+
+data: {"choices":[{"delta":{"content":" is being processed.","role":"assistant"},"index":0}],"created":1797903582,"id":"3dQpa6TJO5Sk694Pv5-D6Ao","model":"gemini-3.1-flash-lite","object":"chat.completion.chunk","usage":{"completion_tokens":6,"prompt_tokens":11,"total_tokens":17}}
+
+data: {"choices":[{"delta":{"extra_content":{"google":{"thought_signature":"ErcBCrQBAVjVB3ui6aHyF6RNuYYbP3aTz7b/nifJClngaBn+f9hPpj6x71CEJoI80AKQotEH4myp5ee4XsrBgqPOOj1RIpap8MKMCuYoWvuuj5R21ABpxQE+lPSxSHQADHRQGxoxIogUTZ3x37mhFT/gDqvtALX/fj+rX1W/9sUPucxjGfDHQrbQeYdF71bFzzXmAJyFLm/Zy5oaLmKqVAiE7NnVnA3HyfYeQnci+mVuvuKP8Bm2+zpD"}},"role":"assistant"},"finish_reason":"stop","index":0}],"created":1797903582,"id":"3dQpa6TJO5Sk694Pv5-D6Ao","model":"gemini-3.1-flash-lite","object":"chat.completion.chunk","usage":{"completion_tokens":6,"prompt_tokens":11,"total_tokens":17}}
+
+data: [DONE]
+

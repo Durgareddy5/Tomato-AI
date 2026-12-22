@@ -1,0 +1,28 @@
+{
+  "name": "@tomato/gateway",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Data plane: the OpenAI-compatible LLM gateway (POST /v1/chat/completions).",
+  "scripts": {
+    "dev": "tsx watch --env-file-if-exists=../../../.env src/server.ts",
+    "start": "tsx --env-file-if-exists=../../../.env src/server.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@tomato/core": "workspace:*",
+    "@tomato/db": "workspace:*",
+    "@tomato/observability": "workspace:*",
+    "@tomato/providers": "workspace:*",
+    "express": "^5.3.0",
+    "helmet": "^9.0.0",
+    "ioredis": "^6.2.0",
+    "pg": "^8.23.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/pg": "^8.23.1",
+    "openai": "^7.80.0"
+  }
+}

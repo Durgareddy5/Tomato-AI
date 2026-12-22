@@ -1,0 +1,22 @@
+{
+  "name": "@tomato/providers",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "LLM provider adapters (Groq, Gemini, mock) behind one OpenAI-compatible interface.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@tomato/core": "workspace:*",
+    "@tomato/observability": "workspace:*",
+    "ioredis": "^6.2.0",
+    "undici": "^8.14.1"
+  },
+  "devDependencies": {
+    "openai": "^7.80.0"
+  }
+}

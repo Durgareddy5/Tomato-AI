@@ -1,0 +1,28 @@
+{
+  "choices": [
+    {
+      "finish_reason": "tool_calls",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "extra_content": {
+              "google": {
+                "thought_signature": "ErYBCrMBAVjVB3sn82xe1tVrx15gsiPeG5puecu4hJLtThAzwulM64KClQYkux//ere9GN9qRsnjBDB2MjmqexJRtI1bt8vBJjIU0QPgfV+2RRMrdfcCjPaliwiJEvLwaJ3LSWT0Niv8aUNSx4zDfw1ownfcVgTj+9WMCNiOyFxdGz3zIj6DaZ23useTRYAWbsG8HZhZ8cnScZKzmXvHfAOwekP4WYs6uzr1Oh9EMWuZP31pIui2qpw="
+              }
+            },
+            "function": { "arguments": "{\"order_id\":\"TMT-1042\"}", "name": "get_order_details" },
+            "id": "call_10582780927804128308",
+            "type": "function"
+          }
+        ]
+      }
+    }
+  ],
+  "created": 1797903584,
+  "id": "4NQpa5QNzYvr3g-96ZWYCA",
+  "model": "gemini-3.1-flash-lite",
+  "object": "chat.completion",
+  "usage": { "completion_tokens": 26, "prompt_tokens": 62, "total_tokens": 88 }
+}

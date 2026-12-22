@@ -1,0 +1,6 @@
+data: {"choices":[{"delta":{"role":"assistant","tool_calls":[{"extra_content":{"google":{"thought_signature":"ErYBCrMBAVjVB3u6o2ZMQX7XNHzuBAjdLzNBg0pOFni5nyWamm1fVIc4n9qOkjtZaJEihXR5a+62hCE/DubqlrWW06NG/17JpUw3kRKiKEWQP7BzpQ4Dlxwp+mvjH+E2BoxjwyF7kikqcNx32uCqATYI68vKlWjr9tSOT+Q6xfQxcu1i2WXRlPS7gSVfCxrDKIHKeTPdLMGqLD8cSa+WtsQwkEVOM9NlCRdVvl5AxDICXaggjeebiBk="}},"function":{"arguments":"{\"order_id\":\"TMT-1042\"}","name":"get_order_details"},"id":"call_5855071319591087583","type":"function"}]},"index":0}],"created":1797903583,"id":"39Qpa47pAYLdjuMP-aSjiA0","model":"gemini-3.1-flash-lite","object":"chat.completion.chunk","usage":{"completion_tokens":26,"prompt_tokens":62,"total_tokens":88}}
+
+data: {"choices":[{"delta":{"role":"assistant"},"finish_reason":"stop","index":0}],"created":1797903583,"id":"39Qpa47pAYLdjuMP-aSjiA0","model":"gemini-3.1-flash-lite","object":"chat.completion.chunk","usage":{"completion_tokens":26,"prompt_tokens":62,"total_tokens":88}}
+
+data: [DONE]
+

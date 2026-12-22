@@ -1,0 +1,22 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "content": "Your refund is being processed.",
+        "extra_content": {
+          "google": {
+            "thought_signature": "ErYBCrMBAVjVB3tHajcAtXRmsg/gKmkpop8wr4QUOeoGAMZPIUbduzsBjJ5aXLtWCf8jvan1I5yTo9kZO5uRpQAhDtwZtKAPOFI6qds92z1TTtcI84oqGerh/hyNgSHFJQGP6LudErPr1nG0mldTCexh6XMg/tjt6wCtwb9+A4J91qlVMdG3TJq6KoE3HUaEkIsc/445BDfjNHnd9YFqZJEuN7sxVaba7blxx87Q2qw41nXrJ8+UTOk="
+          }
+        },
+        "role": "assistant"
+      }
+    }
+  ],
+  "created": 1797903585,
+  "id": "4dQpa9L9A-PdqfkP1tG_2QY",
+  "model": "gemini-3.1-flash-lite",
+  "object": "chat.completion",
+  "usage": { "completion_tokens": 6, "prompt_tokens": 11, "total_tokens": 17 }
+}

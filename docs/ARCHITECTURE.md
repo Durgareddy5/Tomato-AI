@@ -328,7 +328,7 @@ One breaker per provider. Its state lives in Redis, so all gateway replicas shar
 - In HALF-OPEN, one probe request (lock taken with `SET NX`). Success → CLOSED. Failure → OPEN, with the cooldown doubled (up to 5 minutes).
 
 ### 6.9 Free-tier resilience
-A second model is configured per provider as an extra fallback target, because free-tier limits apply per model.
+A second model is configured per provider as an extra fallback target, because free-tier limits apply per model. Measured on our keys (2026-12-22): Groq `openai/gpt-oss-20b` allows **10 requests per minute**; Gemini `gemini-3.5-flash` and `gemini-flash-latest` return intermittent real `503 "high demand"`. So failover is exercised by real traffic, not only by the chaos header.
 
 ### 6.10 No duplicate tool executions or side effects
 **Basic fact: the gateway never executes tools**, so a gateway retry can never run a tool. Duplicates are still possible at the edges, so each one is closed off:
@@ -382,7 +382,7 @@ A plain "check, then charge afterwards" lets 20 simultaneous requests all pass t
   | Cumulative usage metadata on every chunk | Take the **last** value seen, never the sum |
 
   Each provider's actual behaviour is checked against recorded real streams when its adapter is built.
-- **Reasoning ("thinking") tokens:** when a model reports reasoning tokens separately, the adapter normalizes them into `reasoning_tokens`, and they're billed at the **output** rate. Missing them would undercount cost.
+- **Reasoning ("thinking") tokens:** billed at the **output** rate. They are a **subset** of `completion_tokens`, never added on top (OpenAI's convention, and what Groq reports: `completion_tokens: 42` *includes* `reasoning_tokens: 27`). Adding them again would double-count. If a provider reports `total_tokens > prompt + completion`, the gap is hidden thinking: the normalizer folds it into `completion_tokens` (and `reasoning_tokens`) so it is billed, not lost. Covered by unit tests on recorded responses.
 - **Every cost is in the ledger, charged to the right account:**
 
   | `kind` | What | Charged to |
@@ -769,7 +769,7 @@ provider_pricing · provider_health_events · audit_logs · pii_restore_audit
 
 | Table | Key columns | Notes |
 |---|---|---|
-| `users` | `id`, `email` (unique), `name`, `token_hash`, `is_platform_admin` | Simple per-user token login (SSO/OIDC in production) |
+| `users` | `id`, `email` (unique), `name`, `password_hash`, `is_platform_admin` | Email + password login for the admin UI (SSO/OIDC in production). Passwords are hashed with **scrypt** (Node built-in, deliberately slow), unlike API keys (§5.2): passwords are low-entropy and humans reuse them, so guessing must be expensive |
 | `team_members` | PK (team_id, user_id), `role` (owner · admin · viewer) | The control plane enforces roles: a team manages only its own keys, policies and prompts |
 | `teams` | `id`, `name` (unique), `status`, `created_at` | |
 | `api_keys` | `id`, `team_id`, `key_hash` (unique), `prefix`, `rpm`, `status`, `last_used_at`, `revoked_at` | The raw key is never stored |
@@ -921,6 +921,29 @@ customers ──< orders ──< refunds (unique order_id)
 
 ---
 
+### 6.11 Provider dialects (found by probing, kept in recorded fixtures)
+
+Both providers claim OpenAI compatibility; neither is exact. Every difference below was observed on a live call, recorded under `packages/providers/src/__fixtures__/`, and is covered by a test that replays the recording.
+
+| Difference | Groq | Gemini | Gateway rule |
+|---|---|---|---|
+| Extra fields | `delta.reasoning`, `delta.channel`, `x_groq`, `queue_time`… | `extra_content.google.thought_signature` | Stripped: clients see pure OpenAI |
+| `delta.role` | First chunk only | Repeated on every chunk | Sent once, on the first emitted chunk |
+| Tool-call `index` | Present | **Missing** | Assigned in order of first appearance (the SDKs need it to assemble calls) |
+| `finish_reason` after a tool call | `tool_calls` | **`stop`** | Corrected to `tool_calls` (agents loop on it) |
+| Usage in streams | Final chunks | **Cumulative on every chunk** | Last value wins; always requested upstream (`include_usage`) for billing |
+| Rejected request fields | `extra_content` on messages | `seed`, `presence_penalty`, `frequency_penalty` | Messages rebuilt from an allow-list; unsupported sampling hints dropped and reported in `X-Tomato-Dropped-Params` |
+| SSE framing | Events split across TCP reads | Same | Line-buffered parser with a streaming UTF-8 decoder (tested with random splits and byte-by-byte Hindi text) |
+
+**Gemini thought signatures.** Gemini 3 attaches an opaque `thought_signature` to each function call and rejects the next turn with `400 "Function call is missing a thought_signature"` if the tool call comes back without it (verified). OpenAI clients don't know the field, so:
+1. the adapter strips it from the response and stores it in Redis: `tomato:sig:{team_id}:{tool_call_id}`, TTL 24 h, written after the response (off the hot path);
+2. when a conversation goes to Gemini, the adapter re-attaches stored signatures (one `MGET`, only when the history contains tool calls);
+3. a tool call with no stored signature (made by Groq before a failover, or expired) gets Google's documented placeholder `skip_thought_signature_validator`, on the first call of each step only (that is where Gemini puts real ones).
+
+This is what makes a conversation that started on Groq continue on Gemini after a failover. If Redis is down, placeholders are used and the request still succeeds.
+
+**Timeouts per model** (`catalog.ts`): a first-token timeout (e.g. 8 s for Groq, 10–20 s for Gemini) and a total timeout, enforced with one `AbortController` per upstream call that also fires when the client disconnects. A stream that ends without a `finish_reason` is treated as cut off (a failure), never as a short success.
+
 ## 15A. OpenAI compatibility contract
 
 The client-facing API keeps OpenAI response semantics, because the evaluators' tests and the official SDKs depend on them.
@@ -928,11 +951,11 @@ The client-facing API keeps OpenAI response semantics, because the evaluators' t
 | Area | Contract |
 |---|---|
 | Non-stream response | `id: "chatcmpl-…"`, `object: "chat.completion"`, `created`, `model` (the model that **actually answered**), `choices[{index, message: {role: "assistant", content, tool_calls?}, finish_reason}]`, `usage {prompt_tokens, completion_tokens, total_tokens}` |
-| Tool calls | `message.content: null` when the response is only tool calls; `tool_calls[{id: "call_…", type: "function", function: {name, arguments: "<JSON string>"}}]`; `finish_reason: "tool_calls"` |
+| Tool calls | `message.content: null` when the response is only tool calls; `tool_calls[{id, type: "function", function: {name, arguments: "<JSON string>"}}]` (the provider's tool-call id is kept, so tool results map back without a translation table); `finish_reason: "tool_calls"` |
 | `finish_reason` mapping | Provider values mapped to `stop` · `length` · `tool_calls` · `content_filter` (e.g. max tokens → `length`, safety → `content_filter`) |
 | Streaming | §5.1: chunk shape, `delta.role` first, tool-call deltas, a usage chunk only when requested, `data: [DONE]` |
 | Errors | `{"error": {"message", "type", "param", "code"}}` with the matching HTTP status: 400 `invalid_request_error`, 401 `authentication_error`, 403 `permission_error`, 404 `not_found_error`, 429 (`code`: `rate_limit_exceeded` / `budget_exceeded`) + `Retry-After`, 500 `api_error`, 502/503 provider errors |
-| Request fields | Supported: `model`, `messages` (system / user / assistant / tool), `tools`, `tool_choice`, `stream`, `stream_options`, `temperature`, `top_p`, `max_tokens` / `max_completion_tokens`, `stop`, `response_format`, `user`, `seed`. **Unsupported fields return a clear 400** rather than being silently ignored |
+| Request fields | Supported: `model`, `messages` (system / user / assistant / tool), `tools`, `tool_choice`, `stream`, `stream_options`, `temperature`, `top_p`, `max_tokens` / `max_completion_tokens`, `stop`, `response_format`, `reasoning_effort`, `user` (accepted, never forwarded upstream), `seed`, `presence_penalty`, `frequency_penalty`, `parallel_tool_calls`; text content parts; `developer` role (sent as `system`). **Fields that would change the answer and can't be honoured return a clear 400** with `param` set: `n` > 1, `logprobs`, `top_logprobs`, `logit_bias`, `audio`, non-text `modalities`, `prediction`, image/audio content parts, legacy `functions`/`function_call`. **Bookkeeping fields are accepted and ignored**: `store`, `metadata`, `service_tier`, `n: 1`. Unknown fields are ignored, so newer SDKs keep working |
 | Tomato extensions | Behaviour controls go in `X-Tomato-*` request headers, plus one optional `prompt` request field (§11.1). **No extra fields in response bodies**; metadata travels in `X-Tomato-*` response headers |
 | Cache hits | The same response shape, with a fresh `id` and `created`; only `X-Tomato-Cache: hit` reveals it |
 | `GET /v1/models` | `{object: "list", data: [{id, object: "model", created, owned_by}]}`, including `auto` |
@@ -950,6 +973,23 @@ Enabled only when `ENABLE_EVAL_HOOKS=true`; otherwise they return `404`.
 | `GET /api/eval/providers` | `200 {"providers": ["gemini", "groq"]}`: exactly the names `X-Tomato-Chaos` accepts. The mock provider is **never** listed |
 | `X-Tomato-Chaos` | See §6.7 |
 | Unknown model / `"auto"` | Routed by the team's policy (§6.1) |
+
+**Exact strings (pinned).** The evaluators' scripts match these byte for byte, so they are defined once (`packages/core/src/contract.ts`) and asserted by a contract test that sends real HTTP requests. A rename anywhere fails CI.
+
+| Kind | Exact value |
+|---|---|
+| Endpoint | `POST /v1/chat/completions` |
+| Auth header | `Authorization: Bearer <api_key>` |
+| Endpoint | `POST /api/eval/team` |
+| Request fields | `rpm`, `budget_inr`, `blocked_topics` (all optional) |
+| Response field | `api_key` |
+| Endpoint | `GET /api/eval/providers` |
+| Response field | `providers` (array of strings) |
+| Chaos header | `X-Tomato-Chaos` |
+| Chaos value | `fail-provider=<name>`, `<name>` ∈ `providers` |
+| Model alias | `auto` |
+| Enable flag | `ENABLE_EVAL_HOOKS=true` (and `ENABLE_CHAOS_HEADER=true`) |
+| Agent tool names | `get_order_details`, `check_refund_eligibility`, `initiate_refund`, `notify_customer` (§12); kept stable because traces, evals and the chat UI refer to them by name |
 
 These are covered by contract tests (§21).
 
@@ -1027,16 +1067,76 @@ Lets external AI agents interact with the platform through MCP tools.
 | Agent | Refund scenarios | The §12.6 scenarios, including ownership and prompt injection |
 | Load | G2 | §17 |
 
-**CI (GitHub Actions):** install → lint (ESLint) → typecheck (`tsc --noEmit`) → unit → integration (service containers) → `pnpm audit`. Hot-path modules target **≥ 80% coverage**.
+**CI (GitHub Actions):** install → format check → lint (ESLint) → typecheck (`tsc --noEmit`) → migrate → unit + integration (service containers) → `pnpm audit`, plus a separate **secret scan** job (gitleaks over the **full git history**, not just the latest commit). Hot-path modules target **≥ 80% coverage**.
 
 ---
 
 ## 22. Known limitations (documented honestly)
 
-- Unsupported OpenAI fields (such as `logprobs` and `n` > 1 on Gemini) return a clear 400.
+- Unsupported OpenAI fields that change the output (`n` > 1, `logprobs`, image input…) return a clear 400 (§15A). Sampling hints a provider rejects (`seed`, penalties on Gemini) are dropped and reported in `X-Tomato-Dropped-Params`.
+- Text-only: image and audio inputs are rejected (neither free-tier model set we route to supports them uniformly).
 - There's no provider switch once a stream has started.
 - ₹ figures on the free tier are computed from list prices.
 - The semantic cache *minimizes* wrong answers through opt-in scopes, read-side skips and write-time checks; it can't mathematically guarantee there are none. Pattern-based personalization detection can miss unusual phrasings, which is why caching defaults to off per route.
 - Topic blocking can be evaded by heavy rephrasing.
 - Hindi PII detection is pattern-based.
 - The G2 load test uses the mock provider by design. The embedding latency is reported separately.
+
+---
+
+## 23. Submission checklist (how each item is verified)
+
+| Item from the brief | How we verify it | When |
+|---|---|---|
+| Repo is **public**, created after the brief unlocked | GitHub repo settings; creation date visible on the repo | Before the first push (done) |
+| **Commits across all days** | `git log --format='%ad %s' --date=short` shows commits on every working day (22 and 23 Dec). One commit per phase, each a working state | After every phase |
+| **No secrets** in the repo **or its history** | `.env` git-ignored (only `.env.example` tracked); CI gitleaks job scans the full history on every push; manual scan of tracked files for the real key values before submitting; recorded fixtures contain no keys (checked). If a secret ever lands in a commit: **rotate the key first**, then rewrite history | Every push (CI) + final check |
+| **Live link works in an incognito window** | Final run in a private window, logged out, no cache: admin UI login with each test login, refund chat end to end, the README's `curl` examples against the live URL, valid HTTPS certificate, the eval hooks reachable | Phase 5 (first deploy) and Phase 14 (final) |
+| **README.md**: setup, `.env.example`, test logins, feature status, AI usage log | Outline in §25; every command in it is run from a fresh clone before submitting | Phase 14 |
+| **ARCHITECTURE.md**: diagram, data model, trade-offs | §2.1 (diagram), §13 (data model), §24 (trade-offs) | Kept in sync with code each phase |
+| **Required endpoints and tool names kept exactly** | §16 pinned-strings table + contract test in CI | Phase 2 (hooks), Phase 3 (chaos), Phase 10 (agent tools) |
+
+## 24. Trade-offs
+
+Each row is a decision explained in more detail elsewhere; this table collects them in one place.
+
+| Decision | Alternative | Why we chose it | What we gave up | We'd revisit when |
+|---|---|---|---|---|
+| **Express 5** (§3) | Fastify | Team familiarity, largest middleware ecosystem, async errors handled natively in v5 | Some raw throughput; measured gateway overhead is 1.4–4 ms p50, well inside the 50 ms budget | Overhead p95 approaches the budget |
+| **Separate services** (gateway, control plane, trace worker, eval runner, agent) | One monolith | The hot path is isolated: an admin query, eval run or trace backlog can't slow team traffic; each part scales on its own | More processes to run and deploy | — (the brief requires this split) |
+| **Provider OpenAI-compatible endpoints** (§6.11) | Native Gemini/Groq SDKs | One adapter for all providers; adding a provider is configuration | Their dialect differences (thought signatures, missing `index`, wrong `finish_reason`) must be normalized by us; native-only features unavailable | A needed feature exists only in a native API |
+| **Zero Postgres calls on the hot path**: in-memory config + pub/sub (§5.2) | Read Postgres per request | Overhead budget; Postgres outage doesn't stop auth for known keys | A revoked key can work up to 60 s if a pub/sub message is lost (normally 0 s) | Revocation must be instant under all failures |
+| **Budget checks in Redis (Lua), money truth in an append-only Postgres ledger** (§7) | Postgres only | Atomic reserve in < 1 ms under concurrency; the ledger keeps exact, auditable costs | Two stores to reconcile; a Redis loss is bounded by open reservations and rebuilt from the ledger | — |
+| **Self-hosted Redis** on the same host | Managed (Upstash, ElastiCache) | Sub-millisecond latency, no per-request cost, no external dependency on the hot path | No managed HA or backups (AOF only) | Moving to multiple hosts |
+| **Redis Streams** for traces and usage (§10) | Kafka, SQS | Already running; consumer groups give at-least-once delivery and replay | Single node, retention bounded by memory | Trace volume outgrows memory or needs multi-day replay |
+| **pgvector** for the semantic cache and topics | Dedicated vector DB | One database to run; filter by team first, then exact distance | Fewer ANN tuning options | Millions of cache rows per team |
+| **No fallback after the first byte** (§5.1) | Switch provider mid-stream | The client would receive text from two models stitched together | A mid-stream failure reaches the client as an error event | — |
+| **Hold the 200 until the first chunk** (§5.1) | Send headers immediately | A provider failing before its first token still gets a silent fallback or a clean JSON error | The client sees the connection open slightly later (same time as the first token) | — |
+| **Semantic cache opt-in per route** (§9) | On by default | A wrong cached answer is worse than a cache miss | Lower hit rate and savings | Per-route eval data shows a route is safe |
+| **Reversible PII tokenization**, fails closed (§8) | Mask only | Teams get the answer with real values restored; providers never see them | A vault (encryption, TTL, scoping) to run; if it fails, values stay masked | — |
+| **HMAC-SHA-256 for API keys, scrypt for passwords** | bcrypt for both | Keys are 256 random bits, so a fast hash is safe and costs nothing on the hot path | Needs a server pepper kept out of the database | — |
+| **Mock provider for the load test** (§17) | Real providers | Free-tier quotas (10 RPM on Groq) make 50 real concurrent streams impossible; a known latency isolates gateway overhead | Doesn't measure provider behaviour under load (covered by a small real run) | Paid quotas available |
+| **One EC2 host + Docker Compose** (§15) | ECS / Kubernetes | Fits the budget and timeline; easy to explain and reproduce | No high availability; host loss = downtime | Real production traffic |
+
+## 25. README outline
+
+The README is written for someone seeing the project for the first time, in this order:
+
+1. **What it is**: two sentences, plus the live links (gateway URL, admin UI, refund chat).
+2. **Evaluator quick start**: copy-paste `curl` commands for `POST /api/eval/team`, a streamed `"model": "auto"` call, a tool call, and `X-Tomato-Chaos: fail-provider=groq`, each with its expected output.
+3. **Test logins** (seeded by `infra/seeds`, demo deployment only):
+
+   | Role | Login | Can do |
+   |---|---|---|
+   | Platform admin | `admin@tomato.demo` | Everything: all teams, pricing, providers |
+   | Team owner | `owner@checkout.tomato.demo` | Manage team *checkout*: keys, budgets, policies, prompts |
+   | Team viewer | `viewer@checkout.tomato.demo` | Read-only dashboard and traces for *checkout* |
+   | Refund chat customer | `asha@customer.tomato.demo` | Chat about her own orders only (others are "not found") |
+
+   Demo passwords are listed in the README; they exist only on the demo deployment, whose team budgets are capped so they can't spend real quota. They are never the production `ADMIN_TOKEN`, and they're rotated after evaluation.
+4. **Local setup**: prerequisites (Node 24, pnpm, Docker), then `cp .env.example .env` → `pnpm install` → `pnpm infra:up` → `pnpm db:migrate` → seed → `pnpm dev:*`. A table explains every variable in `.env.example`.
+5. **Feature status**: one row per M1–M8, G1–G3 and bonus: ✅ done / 🟡 partial / ❌ not done, plus the test or screen that proves it. Partial items say what is missing.
+6. **Load test results** (§17): the table, environment and reproduction command.
+7. **Architecture**: a short summary that links to this document.
+8. **AI usage log**: which AI tools were used and for what (design discussion, code generation, test writing); how output was verified (live provider probes, recorded fixtures, tests, manual review of every module); and concrete cases where AI output was wrong and caught. Examples: TypeScript 7 lacks the compiler API that typescript-eslint needs; Gemini appeared not to send `[DONE]` until the raw bytes were checked; an early claim that PII-token answers could be cached, later corrected.
+9. **Known limitations**: links to §22.
