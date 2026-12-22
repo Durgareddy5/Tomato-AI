@@ -4,7 +4,7 @@ import { writeAudit } from '../../common/audit/audit.repository';
 import type { ConfigPublisher } from '../../common/events/config-publisher';
 import { teamsRepository } from '../teams/teams.repository';
 import { apiKeysRepository } from './api-keys.repository';
-import type { ApiKey } from './api-keys.types';
+import type { ApiKey } from './api-keys.model';
 
 export const DEFAULT_RPM = 60;
 

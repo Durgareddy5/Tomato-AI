@@ -1,17 +1,4 @@
-export type ApiKeyStatus = 'active' | 'revoked';
-
-export interface ApiKey {
-  id: string;
-  teamId: string;
-  name: string;
-  keyHash: string;
-  prefix: string;
-  rpm: number;
-  status: ApiKeyStatus;
-  lastUsedAt: Date | null;
-  createdAt: Date;
-  revokedAt: Date | null;
-}
+import type { ApiKey, ApiKeyStatus } from './api-keys.model';
 
 /** Never includes the hash; the raw key exists only in the create response. */
 export interface ApiKeyDto {

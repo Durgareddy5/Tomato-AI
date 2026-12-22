@@ -1,5 +1,5 @@
 import type { Pool } from 'pg';
-import type { ApiKeyRecord } from './auth.types';
+import type { ApiKeyRecord } from './auth.model';
 
 export interface ApiKeyRepository {
   findByHash(keyHash: string): Promise<ApiKeyRecord | undefined>;

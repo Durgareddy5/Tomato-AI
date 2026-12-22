@@ -12,7 +12,7 @@ import { Writable } from 'node:stream';
 import { createApp } from '../app';
 import type { ApiKeyRepository } from '../modules/auth/api-key.repository';
 import { AuthService } from '../modules/auth/auth.service';
-import type { ApiKeyRecord } from '../modules/auth/auth.types';
+import type { ApiKeyRecord } from '../modules/auth/auth.model';
 import { ChatService } from '../modules/chat/chat.service';
 
 export const PEPPER = 'test-pepper-test-pepper-test-pepper';

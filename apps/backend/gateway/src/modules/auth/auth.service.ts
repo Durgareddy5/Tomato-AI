@@ -1,6 +1,6 @@
 import { Errors, hashApiKey, isWellFormedApiKey } from '@tomato/core';
 import type { ApiKeyRepository } from './api-key.repository';
-import type { ApiKeyRecord, AuthContext } from './auth.types';
+import type { ApiKeyRecord, AuthContext } from './auth.model';
 
 interface CacheEntry {
   record: ApiKeyRecord | undefined; // undefined = known-unknown key (negative cache)

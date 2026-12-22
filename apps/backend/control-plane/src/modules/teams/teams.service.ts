@@ -7,7 +7,7 @@ import { apiKeysRepository } from '../api-keys/api-keys.repository';
 import { budgetsRepository } from '../budgets/budgets.repository';
 import { policiesRepository } from '../policies/policies.repository';
 import { teamsRepository } from './teams.repository';
-import type { Team, TeamStatus } from './teams.types';
+import type { Team, TeamStatus } from './teams.model';
 
 export interface CreateTeamInput {
   name: string;

@@ -1,17 +1,6 @@
 import { newId } from '@tomato/core';
 import type { Queryable } from '@tomato/db';
-
-export type BudgetPeriod = 'daily' | 'monthly';
-
-export interface Budget {
-  id: string;
-  teamId: string;
-  period: BudgetPeriod;
-  /** numeric comes back as a string: money is never a float (§7.3). */
-  limitInr: string | null;
-  limitTokens: string | null;
-  warnPct: number;
-}
+import type { Budget, BudgetPeriod } from './budgets.model';
 
 const COLUMNS = `id, team_id AS "teamId", period, limit_inr AS "limitInr",
   limit_tokens AS "limitTokens", warn_pct AS "warnPct"`;

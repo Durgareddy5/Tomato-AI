@@ -1,4 +1,4 @@
-import type { AuthContext } from '../../modules/auth/auth.types';
+import type { AuthContext } from '../../modules/auth/auth.model';
 import type { RequestContext } from '../../common/middlewares/request-context';
 
 declare global {

@@ -1,9 +1,10 @@
 import { Errors, parseRequest } from '@tomato/core';
 import type { Request, Response } from 'express';
 import type { ApiKeysService } from '../api-keys/api-keys.service';
-import { toApiKeyDto } from '../api-keys/api-keys.types';
+import { toApiKeyDto } from '../api-keys/api-keys.dto';
 import type { TeamsService } from './teams.service';
-import { toTeamDto } from './teams.types';
+import { toBudgetDto } from '../budgets/budgets.dto';
+import { toTeamDto } from './teams.dto';
 import { createKeyBody, createTeamBody, updateTeamBody, uuidParam } from './teams.validator';
 
 /**
@@ -33,11 +34,7 @@ export class TeamsController {
     res.json({
       team: toTeamDto(team),
       keys: keys.map(toApiKeyDto),
-      budgets: budgets.map((b) => ({
-        period: b.period,
-        limit_inr: b.limitInr,
-        warn_pct: b.warnPct,
-      })),
+      budgets: budgets.map(toBudgetDto),
       blocked_topics: blockedTopics,
     });
   };

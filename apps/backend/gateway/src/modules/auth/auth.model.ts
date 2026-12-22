@@ -1,3 +1,9 @@
+/**
+ * Auth models. `ApiKeyRecord` is a `platform.api_keys` row joined with its
+ * `platform.teams` row (infra/migrations/002_tenancy.sql), as read by the
+ * gateway. `AuthContext` is the authenticated caller attached to a request.
+ * No DTO file: auth returns no API response of its own.
+ */
 /** Who is calling: attached to the request after authentication. */
 export interface AuthContext {
   keyId: string;

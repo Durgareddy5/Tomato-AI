@@ -1,5 +1,5 @@
 import type { Queryable } from '@tomato/db';
-import type { ApiKey } from './api-keys.types';
+import type { ApiKey } from './api-keys.model';
 
 const COLUMNS = `id, team_id AS "teamId", name, key_hash AS "keyHash", prefix, rpm, status,
   last_used_at AS "lastUsedAt", created_at AS "createdAt", revoked_at AS "revokedAt"`;

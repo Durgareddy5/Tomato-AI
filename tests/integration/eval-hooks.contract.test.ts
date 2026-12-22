@@ -159,7 +159,9 @@ describe.skipIf(!hasInfra)('Phase 2: eval hooks, admin API, instant revocation',
         blocked_topics: string[];
       };
       expect(detail.keys[0]?.rpm).toBe(7);
-      expect(detail.budgets).toEqual([{ period: 'monthly', limit_inr: '12.5000', warn_pct: 80 }]);
+      expect(detail.budgets).toEqual([
+        { period: 'monthly', limit_inr: '12.5000', limit_tokens: null, warn_pct: 80 },
+      ]);
       expect(detail.blocked_topics).toEqual(['competitor pricing', 'crypto trading']); // deduped
 
       const audit = await pg.query(

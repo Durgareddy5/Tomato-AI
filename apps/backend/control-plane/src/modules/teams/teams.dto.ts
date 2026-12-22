@@ -1,13 +1,6 @@
-export type TeamStatus = 'active' | 'suspended';
+import type { Team, TeamStatus } from './teams.model';
 
-export interface Team {
-  id: string;
-  name: string;
-  status: TeamStatus;
-  createdAt: Date;
-}
-
-/** API shape (snake_case, like the rest of the public API). */
+/** API response shape (snake_case, like the rest of the public API). */
 export interface TeamDto {
   id: string;
   name: string;

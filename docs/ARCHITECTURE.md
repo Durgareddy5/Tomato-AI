@@ -144,7 +144,18 @@ tomato-ai/
 ```
 
 **Backend service layout (feature modules):**
-`src/modules/<feature>/{routes,controller,service,repository,validator,dto}` + `src/common/{errors,middlewares,responses,utils}` + `src/config/` + `src/shared/types/express.d.ts` + `app.ts` + `server.ts`.
+`src/modules/<feature>/{routes,controller,service,repository,model,dto,validator}` + `src/common/{errors,middlewares,responses,utils}` + `src/config/` + `src/shared/types/express.d.ts` + `app.ts` + `server.ts`.
+
+Four kinds of "schema", each with one home (no ORM: plain SQL with `pg`):
+
+| Kind | File | Example |
+|---|---|---|
+| Database truth (tables, constraints) | `infra/migrations/NNN_*.sql` | `platform.teams` |
+| The row's shape in TypeScript | `<feature>.model.ts` | `Team` (camelCase fields, mirrors the table) |
+| What the API returns | `<feature>.dto.ts` + `to<Feature>Dto()` mapper | `TeamDto` (snake_case; never secrets such as `key_hash`) |
+| What a request may contain | `<feature>.validator.ts` (zod) | `createTeamBody` |
+
+A module gets a `dto` file only when it returns API output (e.g. gateway `auth` has a model but no DTO).
 - The gateway adds `pipeline/`, `routing/`, `resilience/`, `cache/`, `limits/`, `accounting/`, `pii-vault/`, `tracing/` and `streaming/`.
 - Workers use `jobs/`, `service/` and `repository/` (no routes or controllers).
 

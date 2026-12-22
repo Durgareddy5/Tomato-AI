@@ -1,5 +1,5 @@
 import type { Queryable } from '@tomato/db';
-import type { Team, TeamStatus } from './teams.types';
+import type { Team, TeamStatus } from './teams.model';
 
 const COLUMNS = `id, name, status, created_at AS "createdAt"`;
 
