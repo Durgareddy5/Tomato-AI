@@ -14,6 +14,8 @@ import { NO_BUDGETS } from '../billing/budget-limits';
 import { InMemoryBudgetStore } from '../billing/budget-store.memory';
 import { OutputCaps } from '../billing/output-caps';
 import { catalogPricingStore, type PriceOverrides } from './catalog-prices';
+import { SwitchableBudgetStore } from './switchable-budget-store';
+import { namedTestUuid, testUuid } from './test-ids';
 import type { ApiKeyRepository } from '../modules/auth/api-key.repository';
 import { AuthService } from '../modules/auth/auth.service';
 import type { ApiKeyRecord } from '../modules/auth/auth.model';
@@ -26,6 +28,8 @@ import { PolicyStore } from '../routing/policy-store';
 import type { RoutingPolicy } from '../routing/routing-policy.model';
 
 export const PEPPER = 'test-pepper-test-pepper-test-pepper';
+/** The default team of test keys (a UUID, like real team ids). */
+export const TEST_TEAM_ID = namedTestUuid('team:checkout');
 
 export class InMemoryApiKeyRepository implements ApiKeyRepository {
   readonly records = new Map<string, ApiKeyRecord>();
@@ -35,10 +39,10 @@ export class InMemoryApiKeyRepository implements ApiKeyRepository {
     const { key, prefix } = generateApiKey();
     this.records.set(hashApiKey(key, PEPPER), {
       // Unique per key, like real keys: each has its own RPM window.
-      keyId: `key-${this.records.size + 1}`,
+      keyId: testUuid(),
       keyPrefix: prefix,
       keyStatus: 'active',
-      teamId: 'team-1',
+      teamId: TEST_TEAM_ID,
       teamName: 'checkout',
       teamStatus: 'active',
       rpm: 60,
@@ -130,7 +134,11 @@ export async function createTestRouting(
 
 /** A real gateway (Express + real HTTP) in front of the real mock LLM. */
 export async function startTestGateway(
-  options: { policies?: RoutingPolicy[]; priceOverrides?: PriceOverrides } = {},
+  options: {
+    policies?: RoutingPolicy[];
+    priceOverrides?: PriceOverrides;
+    gatewayReplicas?: number;
+  } = {},
 ) {
   const mock = createMockLlmServer({ firstTokenMs: 5, tokenDelayMs: 1, tokens: 12 });
   const mockUrl = await mock.listen();
@@ -155,11 +163,14 @@ export async function startTestGateway(
     logger,
     options.priceOverrides,
   );
+  // `budgetSwitch.down = true` makes the store fail like Redis does when it is down.
+  const budgetSwitch = new SwitchableBudgetStore(routing.budgetStore);
   const app = createApp({
     logger,
     authService: new AuthService(keys, { pepper: PEPPER }),
     chatService: routing.chatService,
-    budgetStore: routing.budgetStore,
+    budgetStore: budgetSwitch,
+    ...(options.gatewayReplicas && { gatewayReplicas: options.gatewayReplicas }),
     routingHeaders: routing.routingHeaders,
     registry,
     readinessChecks: { fake: async () => {} },
@@ -173,7 +184,9 @@ export async function startTestGateway(
     mock,
     keys,
     logs,
+    /** The store itself (bypasses budgetSwitch: tests can read counters while "down"). */
     budgetStore: routing.budgetStore,
+    budgetSwitch,
     health: routing.health,
     latencySamples: routing.latencySamples,
     resetResilience: routing.resetResilience,

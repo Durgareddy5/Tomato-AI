@@ -1,5 +1,7 @@
+import { parseUsageEvent, type UsageCharge, type UsageEvent } from '@tomato/core';
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
+import { testUuid } from '../test-support/test-ids';
 import { headroomOf, NO_BUDGETS, type TeamBudgets } from './budget-limits';
 import type { AdmitResult, BudgetStore } from './budget-store';
 import { budgetPeriods } from './periods';
@@ -7,7 +9,7 @@ import { budgetPeriods } from './periods';
 /**
  * One behaviour suite for every BudgetStore (in-memory and Redis). Both must
  * pass it, which keeps the Lua scripts and the TypeScript rules identical.
- * State is observed only through the store's own methods.
+ * State is observed through the store's own methods and its usage events.
  */
 export const CONTRACT_T0 = Date.parse('2026-12-22T10:00:00Z');
 const periods = budgetPeriods(CONTRACT_T0);
@@ -21,17 +23,32 @@ export const monthlyBudget = (
   monthly: { limitMicroInr, limitTokens, warnPct: 80 },
 });
 
+export interface ContractSubject {
+  store: BudgetStore;
+  /** Every event the store has written to its usage stream, oldest first, as stored (JSON). */
+  rawEvents: () => Promise<string[]>;
+}
+
 export function budgetStoreContract(
   name: string,
-  makeStore: (clock: { now: number }) => BudgetStore,
+  makeStore: (clock: { now: number }) => ContractSubject,
 ) {
   describe(`BudgetStore contract: ${name}`, () => {
     const setup = () => {
       const clock = { now: CONTRACT_T0 };
-      const store = makeStore(clock);
-      // Ids prefixed "test-": the Redis suite deletes keys by that prefix.
-      const team = { teamId: `test-${randomUUID()}`, keyId: `test-${randomUUID()}` };
+      const { store, rawEvents } = makeStore(clock);
+      // Test UUIDs and "test-" request ids: the Redis suite deletes keys by those prefixes.
+      const team = { teamId: testUuid(), keyId: testUuid() };
       const rid = () => `test-${randomUUID()}`;
+      /** This team's events; each must be valid by the schema the ledger writer uses. */
+      const events = async (): Promise<UsageEvent[]> =>
+        (await rawEvents())
+          .map((raw) => {
+            const e = parseUsageEvent(raw);
+            if (!e) throw new Error(`invalid usage event: ${raw}`);
+            return e;
+          })
+          .filter((e) => e.teamId === team.teamId);
       const admit = (rpm = 1000) => store.admit({ ...team, rpm, requestId: rid(), periods });
       const usage = async () => {
         const r = await admit();
@@ -40,7 +57,7 @@ export function budgetStoreContract(
       };
       const reserve = (requestId: string, microInr: bigint, budgets: TeamBudgets, tokens = 0) =>
         store.reserve({
-          teamId: team.teamId,
+          ...team,
           requestId,
           microInr,
           tokens,
@@ -48,9 +65,17 @@ export function budgetStoreContract(
           budgets,
           periods,
         });
-      const settle = (requestId: string, microInr: bigint, tokens: number) =>
-        store.settle({ teamId: team.teamId, requestId, microInr, tokens, periods });
-      return { clock, store, team, rid, admit, usage, reserve, settle };
+      const settle = (requestId: string, microInr: bigint, tokens: number, charge?: UsageCharge) =>
+        store.settle({
+          ...team,
+          requestId,
+          requestAtMs: CONTRACT_T0,
+          microInr,
+          tokens,
+          ...(charge && { charge }),
+          periods,
+        });
+      return { clock, store, team, rid, admit, usage, reserve, settle, events };
     };
 
     it('per-key RPM: a sliding 60 s window; a refused request does not use a slot', async () => {
@@ -157,7 +182,7 @@ export function budgetStoreContract(
       const { clock, store, team, rid, settle, usage } = setup();
       const id = rid();
       await store.reserve({
-        teamId: team.teamId,
+        ...team,
         requestId: id,
         microInr: 300_000n,
         tokens: 100,
@@ -190,6 +215,113 @@ export function budgetStoreContract(
       const r = await usage();
       expect(r.allowed && r.usage.monthly.spentMicroInr).toBe(999_999_999_999_999n);
       expect(r.allowed && r.usage.held.microInr).toBe(1n);
+    });
+
+    describe('usage events: written with the change, and only then', () => {
+      const charge: UsageCharge = {
+        provider: 'groq',
+        model: 'openai/gpt-oss-20b',
+        pricingId: '0193f1b2-7c4a-7e21-9a3b-1c2d3e4f5a6d',
+        usdInrRate: '92.3532',
+        promptTokens: 81,
+        cachedTokens: 0,
+        completionTokens: 42,
+        reasoningTokens: 27,
+        costUsd: '0.000028890000',
+        costInr: '0.0026680839480000',
+        estimated: false,
+      };
+
+      it('reserve -> one event per change; a refused reserve writes none', async () => {
+        const { clock, team, rid, reserve, events } = setup();
+        const id = rid();
+        expect(await reserve(id, 600_000n, monthlyBudget(RUPEE), 10)).toBe(true);
+        clock.now = CONTRACT_T0 + 5;
+        expect(await reserve(id, 200_000n, monthlyBudget(RUPEE), 4)).toBe(true); // a fallback
+        expect(await reserve(rid(), 900_000n, monthlyBudget(RUPEE))).toBe(false);
+        expect(await events()).toEqual([
+          {
+            v: 1,
+            type: 'reserve',
+            requestId: id,
+            ...team,
+            atMs: CONTRACT_T0,
+            microInr: '600000',
+            tokens: 10,
+            expiresAtMs: CONTRACT_T0 + 300_000,
+          },
+          {
+            v: 1,
+            type: 'reserve',
+            requestId: id,
+            ...team,
+            atMs: CONTRACT_T0 + 5,
+            microInr: '200000',
+            tokens: 4,
+            expiresAtMs: CONTRACT_T0 + 300_005,
+          },
+        ]);
+      });
+
+      it('settle -> one event with the charge; a duplicate settle writes none', async () => {
+        const { clock, team, rid, reserve, settle, events } = setup();
+        const id = rid();
+        await reserve(id, 600_000n, monthlyBudget(RUPEE), 4352);
+        clock.now = CONTRACT_T0 + 900;
+        expect(await settle(id, 2669n, 123, charge)).toBe(true);
+        expect(await settle(id, 2669n, 123, charge)).toBe(false);
+        const settles = (await events()).filter((e) => e.type === 'settle');
+        expect(settles).toEqual([
+          {
+            v: 1,
+            type: 'settle',
+            requestId: id,
+            ...team,
+            atMs: CONTRACT_T0 + 900,
+            requestAtMs: CONTRACT_T0,
+            microInr: '2669',
+            tokens: 123,
+            charge,
+          },
+        ]);
+      });
+
+      it('a release (nothing served) is a settle event without a charge', async () => {
+        const { rid, reserve, settle, events } = setup();
+        const id = rid();
+        await reserve(id, 600_000n, monthlyBudget(RUPEE));
+        await settle(id, 0n, 0);
+        const last = (await events()).at(-1);
+        expect(last).toMatchObject({ type: 'settle', requestId: id, microInr: '0', tokens: 0 });
+        expect(last).not.toHaveProperty('charge');
+      });
+
+      it('an expired reservation -> an expire event, written by the admit that releases it', async () => {
+        const { clock, team, store, rid, usage, events } = setup();
+        const id = rid();
+        await store.reserve({
+          ...team,
+          requestId: id,
+          microInr: 1n,
+          tokens: 1,
+          expiresAtMs: CONTRACT_T0 + 1000,
+          budgets: monthlyBudget(RUPEE),
+          periods,
+        });
+        clock.now = CONTRACT_T0 + 2000;
+        await usage();
+        await usage(); // released once: no second event
+        expect((await events()).filter((e) => e.type === 'expire')).toEqual([
+          { v: 1, type: 'expire', requestId: id, teamId: team.teamId, atMs: CONTRACT_T0 + 2000 },
+        ]);
+      });
+
+      it('admits and rate-limit refusals write nothing', async () => {
+        const { admit, events } = setup();
+        await admit(1);
+        await admit(1);
+        expect(await events()).toEqual([]);
+      });
     });
   });
 }

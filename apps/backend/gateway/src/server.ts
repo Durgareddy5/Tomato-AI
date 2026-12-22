@@ -17,6 +17,7 @@ const app = createApp({
   authService: container.authService,
   chatService: container.chatService,
   budgetStore: container.budgetStore,
+  gatewayReplicas: env.GATEWAY_REPLICAS,
   routingHeaders: container.routingHeaders,
   registry: container.registry,
   readinessChecks: container.readinessChecks,

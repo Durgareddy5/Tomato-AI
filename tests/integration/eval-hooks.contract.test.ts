@@ -5,6 +5,7 @@
  * The contract strings are written here as LITERALS on purpose. If someone
  * renames a path or field in code (even in CONTRACT), these tests fail.
  */
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -50,6 +51,7 @@ describe.skipIf(!hasInfra)('Phase 2: eval hooks, admin API, instant revocation',
     applicationName: 'it',
   });
   const redis = createRedis({ url: integrationEnv.redisUrl ?? '', name: 'it' });
+  const usageStream = `usage:test-${randomUUID()}`;
   const mock = createMockLlmServer({ firstTokenMs: 1, tokenDelayMs: 0, tokens: 5 });
   let registry: ProviderRegistry;
   let auth: AuthService;
@@ -95,7 +97,8 @@ describe.skipIf(!hasInfra)('Phase 2: eval hooks, admin API, instant revocation',
         logger: silent,
         authService: auth,
         chatService: routing.chatService,
-        budgetStore: new RedisBudgetStore(redis),
+        // Its own usage stream: test traffic must never reach the real ledger.
+        budgetStore: new RedisBudgetStore(redis, Date.now, usageStream),
         routingHeaders: routing.routingHeaders,
         registry,
         readinessChecks: {},
@@ -111,6 +114,7 @@ describe.skipIf(!hasInfra)('Phase 2: eval hooks, admin API, instant revocation',
     await subscriber.close();
     await registry.close();
     await mock.close();
+    await redis.del(usageStream);
     await redis.quit();
     await pg.end();
   });

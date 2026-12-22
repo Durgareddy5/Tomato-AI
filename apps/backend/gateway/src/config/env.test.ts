@@ -40,3 +40,16 @@ describe('gateway env: output caps', () => {
     );
   });
 });
+
+describe('gateway env: replicas', () => {
+  it('defaults to 1 and accepts a count', () => {
+    expect(loadGatewayEnv(minimal).GATEWAY_REPLICAS).toBe(1);
+    expect(loadGatewayEnv({ ...minimal, GATEWAY_REPLICAS: '3' }).GATEWAY_REPLICAS).toBe(3);
+  });
+
+  it.each(['0', '1.5', 'two'])('refuses GATEWAY_REPLICAS=%s', (value) => {
+    expect(() => loadGatewayEnv({ ...minimal, GATEWAY_REPLICAS: value })).toThrow(
+      /GATEWAY_REPLICAS/,
+    );
+  });
+});

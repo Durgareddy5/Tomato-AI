@@ -4,6 +4,7 @@ import express, { type Express } from 'express';
 import helmet from 'helmet';
 import { admission } from './billing/admission.middleware';
 import type { BudgetStore } from './billing/budget-store';
+import { LocalRateLimiter } from './billing/local-rate-limiter';
 import { errorHandler, notFound } from './common/middlewares/error-handler';
 import { requestContext } from './common/middlewares/request-context';
 import { requireApiKey } from './modules/auth/auth.middleware';
@@ -21,6 +22,8 @@ export interface GatewayDeps {
   authService: AuthService;
   chatService: ChatService;
   budgetStore: BudgetStore;
+  /** Replicas behind the load balancer: sizes the per-process RPM while Redis is down. */
+  gatewayReplicas?: number;
   routingHeaders: RoutingHeaderOptions;
   registry: ProviderRegistry;
   readinessChecks: Record<string, ReadinessCheck>;
@@ -50,7 +53,11 @@ export function createApp(deps: GatewayDeps): Express {
     chatRoutes(
       new ChatController(deps.chatService, deps.logger, deps.routingHeaders),
       auth,
-      admission(deps.budgetStore, deps.logger),
+      admission({
+        store: deps.budgetStore,
+        local: new LocalRateLimiter(deps.gatewayReplicas ?? 1),
+        logger: deps.logger,
+      }),
     ),
   );
   v1.use(modelsRoutes(deps.registry, auth));

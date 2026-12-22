@@ -1,6 +1,10 @@
+import type { UsageEvent } from '@tomato/core';
 import type { BudgetPeriodName } from './budget-limits';
 import {
+  expireEvent,
   RATE_WINDOW_MS,
+  reserveEvent,
+  settleEvent,
   type AdmitInput,
   type AdmitResult,
   type BudgetStore,
@@ -11,9 +15,12 @@ import {
 /**
  * Per-process BudgetStore with exactly the rules of the Redis scripts
  * (budget-store.ts); budget-store.contract.ts runs the same tests on both.
- * Used by tests, and as the fallback when Redis is down (§14).
+ * For tests only: when Redis is down, budgeted teams fail closed (503
+ * budget_unavailable) rather than trust one replica's view of the budget.
  */
 export class InMemoryBudgetStore implements BudgetStore {
+  /** The usage stream: every change, in order (unbounded: tests only). */
+  readonly events: UsageEvent[] = [];
   private readonly windows = new Map<string, number[]>();
   /** Spent per period key, e.g. "team:d:2026-12-22". */
   private readonly spent = new Map<string, { microInr: bigint; tokens: number }>();
@@ -50,6 +57,7 @@ export class InMemoryBudgetStore implements BudgetStore {
         this.addHeld(input.teamId, -r.microInr, -r.tokens);
         team!.delete(id);
         expired.push(id);
+        this.events.push(expireEvent(input.teamId, id, now));
       }
     }
     const held = this.held.get(input.teamId) ?? { microInr: 0n, tokens: 0 };
@@ -104,6 +112,7 @@ export class InMemoryBudgetStore implements BudgetStore {
       expiresAtMs: input.expiresAtMs,
     });
     this.reservations.set(input.teamId, team);
+    this.events.push(reserveEvent(input, this.now()));
     return true;
   }
 
@@ -124,6 +133,7 @@ export class InMemoryBudgetStore implements BudgetStore {
         tokens: s.tokens + input.tokens,
       });
     }
+    this.events.push(settleEvent(input, this.now()));
     return true;
   }
 

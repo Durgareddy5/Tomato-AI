@@ -1,5 +1,6 @@
 import type { ModelSpec } from '@tomato/providers';
 import { PricingStore, type PriceVersion } from '../billing/pricing-store';
+import { namedTestUuid } from './test-ids';
 
 /** The rate the seed uses (RBI reference rate, 2026-12-21). */
 export const TEST_USD_INR_RATE = '92.3532';
@@ -7,7 +8,8 @@ export const TEST_USD_INR_RATE = '92.3532';
 /**
  * The catalog's prices as the seed would store them, for tests without
  * Postgres: one version per catalog entry, each closed by the next one's
- * date (00:00 UTC), like pricing.seed.ts does.
+ * date (00:00 UTC), like pricing.seed.ts does. Ids are stable UUIDs, like
+ * the real ones: see testPriceId.
  */
 export function catalogPriceVersions(models: readonly ModelSpec[]): PriceVersion[] {
   return models.flatMap((m) => {
@@ -15,7 +17,7 @@ export function catalogPriceVersions(models: readonly ModelSpec[]): PriceVersion
       p.effectiveFrom === null ? null : Date.parse(`${p.effectiveFrom}T00:00:00Z`),
     );
     return m.pricing.prices.map((p, i) => ({
-      id: `test-price:${m.provider}:${m.id}:${i}`,
+      id: testPriceId(m.provider, m.id, i),
       provider: m.provider,
       model: m.id,
       fromMs: starts[i] ?? null,
@@ -29,6 +31,10 @@ export function catalogPriceVersions(models: readonly ModelSpec[]): PriceVersion
     }));
   });
 }
+
+/** The id of a model's i-th catalog price version in these tests. */
+export const testPriceId = (provider: string, model: string, i: number) =>
+  namedTestUuid(`price:${provider}:${model}:${i}`);
 
 /** model id -> USD per 1M tokens, replacing the catalog price (e.g. to give a mock model a cost). */
 export type PriceOverrides = Record<string, { inputPer1M: string; outputPer1M: string }>;

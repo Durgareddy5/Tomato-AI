@@ -42,6 +42,10 @@ export const gatewayEnvSchema = baseEnvSchema
       })
       .pipe(z.record(z.string(), z.number().int().min(1).max(1_000_000))),
     /** Number of proxy hops in front of the gateway (Caddy = 1). */
+    // Gateway replicas behind the load balancer. Only used while Redis is
+    // down: each replica then grants a key at most rpm / GATEWAY_REPLICAS
+    // requests per minute on its own, so the cluster stays within the RPM.
+    GATEWAY_REPLICAS: z.coerce.number().int().min(1).max(1000).default(1),
     TRUST_PROXY_HOPS: z.coerce.number().int().min(0).default(0),
     SHUTDOWN_GRACE_MS: z.coerce.number().int().min(0).default(25_000),
   })

@@ -1,8 +1,8 @@
-import { costOf, toMicroInr, type BillableTokens } from '@tomato/core';
+import { costOf, Errors, toMicroInr, type BillableTokens, type UsageCharge } from '@tomato/core';
 import type { Logger } from '@tomato/observability';
 import type { ChatRequest, ModelSpec, Usage } from '@tomato/providers';
 import type { AffordableAttempt, BudgetHeadroom } from './affordability';
-import { BUDGET_PERIODS, type BudgetUsage, type TeamBudgets } from './budget-limits';
+import { hasLimits, type BudgetUsage, type TeamBudgets } from './budget-limits';
 import type { BudgetStore, RateLimitState } from './budget-store';
 import { estimateTokens } from './estimate';
 import type { BudgetPeriods } from './periods';
@@ -57,12 +57,10 @@ export interface BillingOutcomeHolder {
 }
 
 interface Charge {
-  version: PriceVersion;
+  /** Exactly what the ledger row will hold (the usage event's `charge`). */
+  ledger: UsageCharge;
   tokens: BillableTokens;
-  usd: string;
-  inr: string;
   microInr: bigint;
-  estimated: boolean;
 }
 
 /**
@@ -75,7 +73,11 @@ interface Charge {
 export class BillingSession {
   /** What is reserved for this request right now. */
   private reservedFor: AffordableAttempt | undefined;
-  /** True once the store actually holds a reservation (teams without limits skip it). */
+  /**
+   * True once the store may hold a reservation for this request (teams
+   * without limits skip it). Also set when a reserve call failed: Redis may
+   * have applied it before the connection broke, and a release is harmless.
+   */
   private heldInStore = false;
   private servedWith: { spec: ModelSpec; version: PriceVersion; request: ChatRequest } | undefined;
   /** For streams: the text sent so far (estimate input if usage never arrives). */
@@ -98,28 +100,36 @@ export class BillingSession {
 
   /** Whether any ₹ or token limit applies. Without one there is nothing to reserve against. */
   get limited(): boolean {
-    return BUDGET_PERIODS.some((p) => {
-      const limit = this.admission.budgets[p];
-      return limit !== null && (limit.limitMicroInr !== null || limit.limitTokens !== null);
-    });
+    return hasLimits(this.admission.budgets);
   }
 
   /**
    * Sets this request's reservation to what `attempt` needs (the first
    * candidate, or a fallback: the amount is replaced, never added).
    * false = it no longer fits (others spent the money since admission).
+   * Throws 503 budget_unavailable if the store cannot be reached: a team
+   * with a budget is never served unchecked (fail closed).
    */
   async reserve(attempt: AffordableAttempt, spec: ModelSpec): Promise<boolean> {
     if (this.limited) {
-      const ok = await this.store.reserve({
-        teamId: this.ids.teamId,
-        requestId: this.ids.requestId,
-        microInr: attempt.reserveMicroInr,
-        tokens: attempt.reserveTokens,
-        expiresAtMs: this.now() + spec.timeouts.totalMs + RESERVATION_GRACE_MS,
-        budgets: this.admission.budgets,
-        periods: this.admission.periods,
-      });
+      let ok: boolean;
+      try {
+        ok = await this.store.reserve({
+          ...this.ids,
+          microInr: attempt.reserveMicroInr,
+          tokens: attempt.reserveTokens,
+          expiresAtMs: this.now() + spec.timeouts.totalMs + RESERVATION_GRACE_MS,
+          budgets: this.admission.budgets,
+          periods: this.admission.periods,
+        });
+      } catch (error) {
+        this.heldInStore = true;
+        this.logger.warn(
+          { err: error, requestId: this.ids.requestId, teamId: this.ids.teamId },
+          'budget store unavailable during reserve: refusing the request (fail closed)',
+        );
+        throw Errors.budgetUnavailable();
+      }
       if (!ok) return false;
       this.heldInStore = true;
     }
@@ -181,11 +191,11 @@ export class BillingSession {
     if (charge) {
       this.outcome.billing = {
         status: 'settled',
-        pricingId: charge.version.id,
+        pricingId: charge.ledger.pricingId,
         ...charge.tokens,
-        costUsd: charge.usd,
-        costInr: charge.inr,
-        estimated: charge.estimated,
+        costUsd: charge.ledger.costUsd,
+        costInr: charge.ledger.costInr,
+        estimated: charge.ledger.estimated,
       };
     }
     if (!charge && !this.heldInStore) {
@@ -193,10 +203,11 @@ export class BillingSession {
       return;
     }
     const fresh = await this.store.settle({
-      teamId: this.ids.teamId,
-      requestId: this.ids.requestId,
+      ...this.ids,
+      requestAtMs: this.admission.admittedAtMs,
       microInr: charge?.microInr ?? 0n,
       tokens: charge ? charge.tokens.promptTokens + charge.tokens.completionTokens : 0,
+      ...(charge && { charge: charge.ledger }),
       periods: this.admission.periods,
     });
     const status = !fresh ? 'already_settled' : charge ? 'settled' : 'released';
@@ -205,19 +216,35 @@ export class BillingSession {
 
   /** Provider usage when there is any; else an o200k estimate of what was sent and streamed. */
   private async charge(served: NonNullable<BillingSession['servedWith']>): Promise<Charge> {
-    let tokens = this.outcome.usage ? tokensFromUsage(this.outcome.usage) : undefined;
+    const usage = this.outcome.usage;
+    let tokens = usage ? tokensFromUsage(usage) : undefined;
     const estimated = tokens === undefined;
     tokens ??= await estimateTokens(served.request, this.completionText?.() ?? '');
     const cost = costOf(served.version.price, tokens);
     return {
-      version: served.version,
       tokens,
-      usd: cost.usd,
-      inr: cost.inr,
       microInr: toMicroInr(cost.inrUnits),
-      estimated,
+      ledger: {
+        provider: served.spec.provider,
+        model: served.spec.id,
+        pricingId: served.version.id,
+        usdInrRate: served.version.price.usdInrRate,
+        promptTokens: tokens.promptTokens,
+        cachedTokens: tokens.cachedPromptTokens,
+        completionTokens: tokens.completionTokens,
+        reasoningTokens: estimated ? 0 : reasoningTokensOf(usage!, tokens.completionTokens),
+        costUsd: cost.usd,
+        costInr: cost.inr,
+        estimated,
+      },
     };
   }
+}
+
+/** A subset of the completion (§7.3): reported for the record, never billed twice. */
+function reasoningTokensOf(usage: Usage, completionTokens: number): number {
+  const n = usage.completion_tokens_details?.reasoning_tokens ?? 0;
+  return Number.isSafeInteger(n) && n > 0 ? Math.min(n, completionTokens) : 0;
 }
 
 /**

@@ -1,11 +1,11 @@
-import { costOf, toMicroInr } from '@tomato/core';
+import { costOf, encodeUsageEvent, parseUsageEvent, toMicroInr } from '@tomato/core';
 import type { Usage } from '@tomato/providers';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { BillingOutcome } from '../../billing/billing-session';
 import type { TeamBudgets } from '../../billing/budget-limits';
 import { budgetPeriods } from '../../billing/periods';
-import { TEST_USD_INR_RATE } from '../../test-support/catalog-prices';
+import { TEST_USD_INR_RATE, testPriceId } from '../../test-support/catalog-prices';
 import { startTestGateway } from '../../test-support/test-gateway';
 
 /**
@@ -96,7 +96,7 @@ describe('the charge is the provider’s usage, exactly', () => {
     });
     expect(await billingOf(requestId)).toEqual({
       status: 'settled',
-      pricingId: 'test-price:mock:mock-fast:0',
+      pricingId: testPriceId('mock', 'mock-fast', 0),
       promptTokens: usage.prompt_tokens,
       cachedPromptTokens: 0,
       completionTokens: usage.completion_tokens,
@@ -131,6 +131,48 @@ describe('the charge is the provider’s usage, exactly', () => {
       completionTokens: usage.completion_tokens,
     });
     expect((await countersOf(teamId)).monthly.spentMicroInr).toBe(expectedMicroInr(usage));
+  });
+
+  it('the usage stream gets exactly one reserve and one settle event, valid for the ledger writer', async () => {
+    const { teamId, key } = newTeam(monthly(1));
+    const before = Date.now();
+    const { text, requestId } = await chat(key);
+    await billingOf(requestId);
+    const usage = (JSON.parse(text) as { usage: Usage }).usage;
+    const events = gw.budgetStore.events.filter((e) => e.teamId === teamId);
+    // Each one survives the JSON round trip and the schema the trace-worker uses.
+    for (const e of events) expect(parseUsageEvent(encodeUsageEvent(e))).toEqual(e);
+    expect(events.map((e) => [e.type, e.requestId])).toEqual([
+      ['reserve', requestId],
+      ['settle', requestId],
+    ]);
+    const settle = events[1]!;
+    if (settle.type !== 'settle') throw new Error('expected a settle event');
+    const exact = costOf(MOCK_FAST, {
+      promptTokens: usage.prompt_tokens,
+      cachedPromptTokens: 0,
+      completionTokens: usage.completion_tokens,
+    });
+    expect(settle).toMatchObject({
+      microInr: expectedMicroInr(usage).toString(),
+      tokens: usage.prompt_tokens + usage.completion_tokens,
+      charge: {
+        provider: 'mock',
+        model: 'mock-fast',
+        pricingId: testPriceId('mock', 'mock-fast', 0),
+        usdInrRate: TEST_USD_INR_RATE,
+        promptTokens: usage.prompt_tokens,
+        cachedTokens: 0,
+        completionTokens: usage.completion_tokens,
+        reasoningTokens: 0,
+        costUsd: exact.usd,
+        costInr: exact.inr,
+        estimated: false,
+      },
+    });
+    // created_at of the ledger row = admission time, before the settle.
+    expect(settle.requestAtMs).toBeGreaterThanOrEqual(before);
+    expect(settle.requestAtMs).toBeLessThanOrEqual(settle.atMs);
   });
 
   it('a team without a budget is charged too (nothing reserved, spend still counted)', async () => {

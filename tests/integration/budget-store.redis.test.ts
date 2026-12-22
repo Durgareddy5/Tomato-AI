@@ -8,6 +8,7 @@ import {
 } from '../../apps/backend/gateway/src/billing/budget-store.contract';
 import { budgetKeys, RedisBudgetStore } from '../../apps/backend/gateway/src/billing/budget-store';
 import { budgetPeriods } from '../../apps/backend/gateway/src/billing/periods';
+import { TEST_UUID_PREFIX, testUuid } from '../../apps/backend/gateway/src/test-support/test-ids';
 import { hasInfra, integrationEnv } from './infra';
 
 const periods = budgetPeriods(CONTRACT_T0);
@@ -18,8 +19,19 @@ describe.skipIf(!hasInfra)('Redis budget store (real Redis, Lua)', () => {
     createRedis({ url: integrationEnv.redisUrl ?? '', name: `it-budget-${i}` }),
   );
 
+  // This suite's own usage stream: read by the contract, deleted afterwards.
+  const stream = `usage:test-${randomUUID()}`;
+  const rawEvents = async () =>
+    (await redis.xrange(stream, '-', '+')).map(([, fields]) => {
+      expect(fields).toHaveLength(2); // one field per entry: e = the event JSON
+      expect(fields[0]).toBe('e');
+      return fields[1]!;
+    });
+
   afterAll(async () => {
-    for (const pattern of ['budget:test-*', 'rl:test-*', 'settle:test-*']) {
+    await redis.del(stream);
+    const patterns = [`budget:${TEST_UUID_PREFIX}-*`, `rl:${TEST_UUID_PREFIX}-*`, 'settle:test-*'];
+    for (const pattern of patterns) {
       const keys: string[] = [];
       for await (const batch of redis.scanStream({ match: pattern, count: 500 })) {
         keys.push(...(batch as string[]));
@@ -30,14 +42,18 @@ describe.skipIf(!hasInfra)('Redis budget store (real Redis, Lua)', () => {
   });
 
   // The same suite as the in-memory store: proves the Lua and the TypeScript agree.
-  budgetStoreContract('redis', (clock) => new RedisBudgetStore(redis, () => clock.now));
+  budgetStoreContract('redis', (clock) => ({
+    store: new RedisBudgetStore(redis, () => clock.now, stream),
+    rawEvents,
+  }));
 
-  const store = new RedisBudgetStore(redis, () => CONTRACT_T0);
-  const teamId = () => `test-${randomUUID()}`;
+  const store = new RedisBudgetStore(redis, () => CONTRACT_T0, stream);
+  const teamId = testUuid;
+  const keyId = testUuid();
   const rid = () => `test-${randomUUID()}`;
 
   it('the RPM window is one sorted set per key that expires with the window', async () => {
-    const keyId = `test-${randomUUID()}`;
+    const keyId = testUuid();
     await store.admit({ keyId, rpm: 5, teamId: teamId(), requestId: rid(), periods });
     expect(await redis.zcard(`rl:${keyId}`)).toBe(1);
     expect(await redis.pttl(`rl:${keyId}`)).toBeGreaterThan(59_000);
@@ -48,6 +64,7 @@ describe.skipIf(!hasInfra)('Redis budget store (real Redis, Lua)', () => {
     const id = rid();
     await store.reserve({
       teamId: team,
+      keyId,
       requestId: id,
       microInr: 5n,
       tokens: 5,
@@ -58,7 +75,15 @@ describe.skipIf(!hasInfra)('Redis budget store (real Redis, Lua)', () => {
     const k = budgetKeys(team, periods);
     expect(await redis.hlen(k.resv)).toBe(1);
     expect(await redis.zscore(k.resvExp, id)).toBe(String(CONTRACT_T0 + 300_000));
-    await store.settle({ teamId: team, requestId: id, microInr: 3n, tokens: 3, periods });
+    await store.settle({
+      teamId: team,
+      keyId,
+      requestId: id,
+      requestAtMs: CONTRACT_T0,
+      microInr: 3n,
+      tokens: 3,
+      periods,
+    });
     expect(await redis.hlen(k.resv)).toBe(0);
     expect(await redis.zcard(k.resvExp)).toBe(0);
     expect(await redis.pexpiretime(k.daily)).toBe(periods.daily.endsAtMs + 86_400_000);
@@ -69,11 +94,12 @@ describe.skipIf(!hasInfra)('Redis budget store (real Redis, Lua)', () => {
   it('50 parallel reservations from 5 replicas never exceed the budget', async () => {
     const team = teamId();
     const budgets = monthlyBudget(1_000_000n);
-    const stores = replicas.map((r) => new RedisBudgetStore(r, () => CONTRACT_T0));
+    const stores = replicas.map((r) => new RedisBudgetStore(r, () => CONTRACT_T0, stream));
     const results = await Promise.all(
       Array.from({ length: 50 }, (_, i) =>
         stores[i % stores.length]!.reserve({
           teamId: team,
+          keyId,
           requestId: rid(),
           microInr: 30_000n,
           tokens: 0,
@@ -86,5 +112,8 @@ describe.skipIf(!hasInfra)('Redis budget store (real Redis, Lua)', () => {
     // 33 x ₹0.03 = ₹0.99 fits; a 34th would make ₹1.02.
     expect(results.filter(Boolean)).toHaveLength(33);
     expect(await redis.hget(budgetKeys(team, periods).held, 'micro_inr')).toBe('990000');
+    // The journal agrees with the counters: exactly one event per granted reservation.
+    const reserves = (await rawEvents()).filter((raw) => raw.includes(team));
+    expect(reserves).toHaveLength(33);
   });
 });

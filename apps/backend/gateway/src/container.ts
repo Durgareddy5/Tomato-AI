@@ -79,7 +79,9 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
       registry.catalog.models,
     ),
   });
-  // Rate limits and budgets (§7): atomic Lua scripts in Redis.
+  // Rate limits and budgets (§7): atomic Lua scripts in Redis. If Redis is
+  // down, the admission middleware falls back (per-process RPM, fail closed
+  // for teams with a budget); there is deliberately no in-memory budget store.
   const budgetStore = new RedisBudgetStore(redis);
   const routingHeaders: RoutingHeaderOptions = {
     chaosEnabled: env.ENABLE_CHAOS_HEADER,

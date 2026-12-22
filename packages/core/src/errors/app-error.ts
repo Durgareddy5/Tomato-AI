@@ -91,6 +91,21 @@ export const Errors = {
   budgetExceeded: (message = 'Team budget exceeded for the current period.') =>
     new AppError(message, { status: 429, type: 'rate_limit_error', code: 'budget_exceeded' }),
 
+  /**
+   * The budget store (Redis) cannot be reached and this team has a budget:
+   * refuse rather than risk overspending it (fail closed, §7.2).
+   */
+  budgetUnavailable: (retryAfterSeconds = 5) =>
+    new AppError(
+      "This team's budget cannot be checked right now, so the request was not sent. Retry shortly.",
+      {
+        status: 503,
+        type: 'api_error',
+        code: 'budget_unavailable',
+        headers: { 'Retry-After': String(Math.max(1, Math.ceil(retryAfterSeconds))) },
+      },
+    ),
+
   internal: (message = 'Internal server error.', cause?: unknown) =>
     new AppError(message, { status: 500, type: 'api_error', code: 'internal_error', cause }),
 } as const;

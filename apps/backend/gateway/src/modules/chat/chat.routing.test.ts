@@ -1,10 +1,14 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { MOCK_PLATFORM_POLICY, startTestGateway } from '../../test-support/test-gateway';
+import {
+  MOCK_PLATFORM_POLICY,
+  startTestGateway,
+  TEST_TEAM_ID,
+} from '../../test-support/test-gateway';
 
 /**
  * Routing + failover through the real HTTP gateway and the real mock LLM
  * (§6). Platform policy here: mock-fast (primary) -> mock-quality (fallback).
- * The team `team-1` also has a `refund-agent` route that uses mock-quality only.
+ * The test team (TEST_TEAM_ID) also has a `refund-agent` route that uses mock-quality only.
  */
 let gw: Awaited<ReturnType<typeof startTestGateway>>;
 let key: string;
@@ -15,7 +19,7 @@ beforeAll(async () => {
       MOCK_PLATFORM_POLICY,
       {
         id: 'team-1-refund',
-        teamId: 'team-1',
+        teamId: TEST_TEAM_ID,
         route: 'refund-agent',
         strategy: 'quality',
         timeoutMs: 10_000,

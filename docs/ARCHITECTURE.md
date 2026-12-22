@@ -431,6 +431,11 @@ A plain "check, then charge afterwards" lets 20 simultaneous requests all pass t
 
   Each provider's actual behaviour is checked against recorded real streams when its adapter is built.
 - **Reasoning ("thinking") tokens:** billed at the **output** rate. They are a **subset** of `completion_tokens`, never added on top (OpenAI's convention, and what Groq reports: `completion_tokens: 42` *includes* `reasoning_tokens: 27`). Adding them again would double-count. If a provider reports `total_tokens > prompt + completion`, the gap is hidden thinking: the normalizer folds it into `completion_tokens` (and `reasoning_tokens`) so it is billed, not lost. Covered by unit tests on recorded responses.
+- **Gemini, measured on our keys (2026-12-22, OpenAI-compatible endpoint):**
+  - `max_completion_tokens` and `max_tokens` cap the output identically (`finish_reason: length`).
+  - **Thinking counts against the cap.** With `reasoning_effort: high` and a cap of 40, the answer was empty: `completion_tokens: 0`, `total_tokens: 49` (13 prompt + 36 hidden thinking). The normalizer folds that gap into `completion_tokens`, so it is billed. With a small cap, a thinking model can return nothing; a lowered cap has a floor of 256 tokens, which leaves room for thinking.
+  - A cap of N yields at most N − 4 reported tokens (20 → 16, 40 → 36, 60 → 56; thinking on or off). The 4 tokens appear in no usage field. We bill what is reported; the reservation uses the full cap, so it always covers the charge.
+  - **Thought signatures are not billed:** a follow-up after a tool call cost the same 109 prompt tokens with the real 248-character signature as with the placeholder.
 - **Every cost is in the ledger, charged to the right account:**
 
   | `kind` | What | Charged to |

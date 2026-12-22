@@ -9,3 +9,4 @@ export * from './config-events';
 export * from './errors/validation';
 export * from './money/decimal';
 export * from './money/cost';
+export * from './usage-events';

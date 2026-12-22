@@ -1,3 +1,11 @@
+import {
+  encodeUsageEvent,
+  USAGE_EVENT_FIELD,
+  USAGE_EVENT_VERSION,
+  USAGE_STREAM,
+  type UsageCharge,
+  type UsageEvent,
+} from '@tomato/core';
 import type { Redis } from '@tomato/db';
 import { LuaScript } from '../shared/redis/lua-script';
 import type { BudgetUsage, TeamBudgets } from './budget-limits';
@@ -23,6 +31,13 @@ import type { BudgetPeriods } from './periods';
  * - budget:{team}:resv               hash requestId -> "microInr:tokens", one per request
  * - budget:{team}:resv:exp           sorted set requestId -> expiry (ms): crashed requests
  * - settle:{requestId}               marker: this request has been settled
+ * - usage                            stream: one event per change (§13.7)
+ *
+ * The usage stream is written INSIDE the same scripts (XADD), so it is an
+ * exact journal of the counters: an event exists if and only if the change
+ * happened. A refused reserve or a duplicate settle writes nothing, and no
+ * crash can leave a counter changed without its event (or the reverse).
+ * The ledger writer (trace-worker) turns the events into Postgres rows.
  *
  * Reservations are per team, not per period: money in flight counts against
  * every period, and a request that crosses midnight settles into the
@@ -50,8 +65,8 @@ local function str(key, field) return redis.call('HGET', key, field) or '0' end
 `;
 
 /**
- * KEYS: rl, held, resv, resv:exp, daily, monthly
- * ARGV: now, rpm, window, requestId, sweepLimit
+ * KEYS: rl, held, resv, resv:exp, daily, monthly, usage stream
+ * ARGV: now, rpm, window, requestId, sweepLimit, teamId, event version, event field
  * Rate limited: {0, used, retryAfterMs}
  * Admitted:     {1, used, resetMs, expiredIds, held inr, held tokens,
  *                daily inr, daily tokens, monthly inr, monthly tokens}
@@ -75,6 +90,9 @@ for _, id in ipairs(expired) do
   if tok ~= 0 then redis.call('HINCRBY', KEYS[2], 'tokens', int(-tok)) end
   redis.call('HDEL', KEYS[3], id)
   redis.call('ZREM', KEYS[4], id)
+  -- Built by hand: cjson would print the timestamp as a float. Same shape as expireEvent().
+  redis.call('XADD', KEYS[7], '*', ARGV[8], '{"v":' .. ARGV[7] .. ',"type":"expire","requestId":'
+    .. cjson.encode(id) .. ',"teamId":' .. cjson.encode(ARGV[6]) .. ',"atMs":' .. ARGV[1] .. '}')
 end
 
 return {1, used + 1, tonumber(oldest[2]) + window - now, expired,
@@ -86,10 +104,12 @@ return {1, used + 1, tonumber(oldest[2]) + window - now, expired,
 /**
  * Sets this request's reservation to the given amount (first attempt, or a
  * fallback to a cheaper or dearer model), if it still fits.
- * KEYS: held, resv, resv:exp, daily, monthly
+ * KEYS: held, resv, resv:exp, daily, monthly, usage stream
  * ARGV: requestId, microInr, tokens, expiresAt, daily inr limit, daily token
- *       limit, monthly inr limit, monthly token limit ('' = no limit), keyTtl
- * Returns 1 if reserved, 0 if it does not fit (nothing changed).
+ *       limit, monthly inr limit, monthly token limit ('' = no limit), keyTtl,
+ *       event field, event JSON
+ * Returns 1 if reserved (and the event appended), 0 if it does not fit
+ * (nothing changed, nothing appended).
  */
 const RESERVE_LUA = `${LUA_HELPERS}
 local newInr, newTok = tonumber(ARGV[2]), tonumber(ARGV[3])
@@ -111,15 +131,18 @@ if newTok ~= oldTok then redis.call('HINCRBY', KEYS[1], 'tokens', int(newTok - o
 redis.call('HSET', KEYS[2], ARGV[1], ARGV[2] .. ':' .. ARGV[3])
 redis.call('ZADD', KEYS[3], ARGV[4], ARGV[1])
 for i = 1, 3 do redis.call('PEXPIRE', KEYS[i], ARGV[9]) end
+redis.call('XADD', KEYS[6], '*', ARGV[10], ARGV[11])
 return 1
 `;
 
 /**
  * Charges the actual cost and releases the reservation, once per request.
  * Also the release path: a failed request settles what it consumed (often 0).
- * KEYS: settle marker, held, resv, resv:exp, daily, monthly
- * ARGV: requestId, microInr, tokens, markerTtl, daily expireAt, monthly expireAt, keyTtl
- * Returns 1 if settled now, 0 if it had been settled already.
+ * KEYS: settle marker, held, resv, resv:exp, daily, monthly, usage stream
+ * ARGV: requestId, microInr, tokens, markerTtl, daily expireAt, monthly expireAt,
+ *       keyTtl, event field, event JSON
+ * Returns 1 if settled now (event appended), 0 if it had been settled already
+ * (nothing changed, nothing appended).
  */
 const SETTLE_LUA = `${LUA_HELPERS}
 if not redis.call('SET', KEYS[1], '1', 'NX', 'PX', ARGV[4]) then return 0 end
@@ -135,6 +158,7 @@ for i = 5, 6 do
   if ARGV[3] ~= '0' then redis.call('HINCRBY', KEYS[i], 'tokens', ARGV[3]) end
   redis.call('PEXPIREAT', KEYS[i], ARGV[i])
 end
+redis.call('XADD', KEYS[7], '*', ARGV[8], ARGV[9])
 return 1
 `;
 
@@ -171,6 +195,7 @@ export type AdmitResult =
 
 export interface ReserveInput {
   teamId: string;
+  keyId: string;
   requestId: string;
   microInr: bigint;
   tokens: number;
@@ -182,9 +207,15 @@ export interface ReserveInput {
 
 export interface SettleInput {
   teamId: string;
+  keyId: string;
   requestId: string;
+  /** Admission time: the ledger row's created_at. */
+  requestAtMs: number;
+  /** Added to the period counters (0 = a release: nothing was served). */
   microInr: bigint;
   tokens: number;
+  /** What was served and at what price; absent when nothing was. */
+  charge?: UsageCharge;
   /** The periods the request was admitted in. */
   periods: BudgetPeriods;
 }
@@ -196,6 +227,43 @@ export interface BudgetStore {
   /** true = settled now; false = this request was already settled (nothing changed). */
   settle(input: SettleInput): Promise<boolean>;
 }
+
+// ---------------------------------------------------------- usage events ---
+// Both stores build their events here (the expire event is also built in
+// ADMIT_LUA, in the same shape), so they are identical by construction.
+
+export const reserveEvent = (input: ReserveInput, atMs: number): UsageEvent => ({
+  v: USAGE_EVENT_VERSION,
+  type: 'reserve',
+  requestId: input.requestId,
+  teamId: input.teamId,
+  keyId: input.keyId,
+  atMs,
+  microInr: input.microInr.toString(),
+  tokens: input.tokens,
+  expiresAtMs: input.expiresAtMs,
+});
+
+export const settleEvent = (input: SettleInput, atMs: number): UsageEvent => ({
+  v: USAGE_EVENT_VERSION,
+  type: 'settle',
+  requestId: input.requestId,
+  teamId: input.teamId,
+  keyId: input.keyId,
+  atMs,
+  requestAtMs: input.requestAtMs,
+  microInr: input.microInr.toString(),
+  tokens: input.tokens,
+  ...(input.charge && { charge: input.charge }),
+});
+
+export const expireEvent = (teamId: string, requestId: string, atMs: number): UsageEvent => ({
+  v: USAGE_EVENT_VERSION,
+  type: 'expire',
+  requestId,
+  teamId,
+  atMs,
+});
 
 const limitArg = (value: bigint | number | null | undefined) =>
   value === null || value === undefined ? '' : value.toString();
@@ -210,6 +278,8 @@ export class RedisBudgetStore implements BudgetStore {
   constructor(
     private readonly redis: Redis,
     private readonly now: () => number = Date.now,
+    /** Tests pass their own stream, so they can read and delete it. */
+    private readonly usageStream: string = USAGE_STREAM,
   ) {}
 
   async admit(input: AdmitInput): Promise<AdmitResult> {
@@ -217,8 +287,17 @@ export class RedisBudgetStore implements BudgetStore {
     const now = this.now();
     const raw = (await admitScript.run(
       this.redis,
-      [`rl:${input.keyId}`, k.held, k.resv, k.resvExp, k.daily, k.monthly],
-      [now, input.rpm, RATE_WINDOW_MS, input.requestId, SWEEP_LIMIT],
+      [`rl:${input.keyId}`, k.held, k.resv, k.resvExp, k.daily, k.monthly, this.usageStream],
+      [
+        now,
+        input.rpm,
+        RATE_WINDOW_MS,
+        input.requestId,
+        SWEEP_LIMIT,
+        input.teamId,
+        USAGE_EVENT_VERSION,
+        USAGE_EVENT_FIELD,
+      ],
     )) as [number, number, number, string[]?, ...string[]];
     const [allowed, used, waitMs] = raw;
     const rateLimit = {
@@ -246,7 +325,7 @@ export class RedisBudgetStore implements BudgetStore {
     const { daily, monthly } = input.budgets;
     const ok = await reserveScript.run(
       this.redis,
-      [k.held, k.resv, k.resvExp, k.daily, k.monthly],
+      [k.held, k.resv, k.resvExp, k.daily, k.monthly, this.usageStream],
       [
         input.requestId,
         input.microInr.toString(),
@@ -257,6 +336,8 @@ export class RedisBudgetStore implements BudgetStore {
         limitArg(monthly?.limitMicroInr),
         limitArg(monthly?.limitTokens),
         TEAM_KEY_TTL_MS,
+        USAGE_EVENT_FIELD,
+        encodeUsageEvent(reserveEvent(input, this.now())),
       ],
     );
     return ok === 1;
@@ -267,7 +348,15 @@ export class RedisBudgetStore implements BudgetStore {
     const k = budgetKeys(input.teamId, input.periods);
     const done = await settleScript.run(
       this.redis,
-      [`settle:${input.requestId}`, k.held, k.resv, k.resvExp, k.daily, k.monthly],
+      [
+        `settle:${input.requestId}`,
+        k.held,
+        k.resv,
+        k.resvExp,
+        k.daily,
+        k.monthly,
+        this.usageStream,
+      ],
       [
         input.requestId,
         input.microInr.toString(),
@@ -276,6 +365,8 @@ export class RedisBudgetStore implements BudgetStore {
         input.periods.daily.endsAtMs + PERIOD_GRACE_MS,
         input.periods.monthly.endsAtMs + PERIOD_GRACE_MS,
         TEAM_KEY_TTL_MS,
+        USAGE_EVENT_FIELD,
+        encodeUsageEvent(settleEvent(input, this.now())),
       ],
     );
     return done === 1;

@@ -23,6 +23,13 @@ export type TeamBudgets = Readonly<Record<BudgetPeriodName, PeriodLimit | null>>
 
 export const NO_BUDGETS: TeamBudgets = { daily: null, monthly: null };
 
+/** Whether any ₹ or token limit applies (without one there is nothing to reserve against). */
+export const hasLimits = (budgets: TeamBudgets): boolean =>
+  BUDGET_PERIODS.some((p) => {
+    const limit = budgets[p];
+    return limit !== null && (limit.limitMicroInr !== null || limit.limitTokens !== null);
+  });
+
 /** From the database's text forms: limit_inr numeric(14,4), limit_tokens bigint. */
 export function periodLimitFromRow(
   limitInr: string | null,
