@@ -23,6 +23,24 @@ export const gatewayEnvSchema = baseEnvSchema
      * provider is rate limiting and none said how long (§6.3).
      */
     PROVIDER_RETRY_AFTER_DEFAULT_SECONDS: z.coerce.number().int().min(1).max(60).default(5),
+    /**
+     * Output cap applied (and sent upstream) when a client sets no max_tokens,
+     * so its budget reservation is finite (§7.2). Never above a model's own maximum.
+     */
+    DEFAULT_MAX_OUTPUT_TOKENS: z.coerce.number().int().min(1).max(1_000_000).default(4096),
+    /** Per-model overrides as JSON, e.g. {"openai/gpt-oss-120b":8192}. */
+    DEFAULT_MAX_OUTPUT_TOKENS_BY_MODEL: z
+      .string()
+      .default('{}')
+      .transform((text, ctx) => {
+        try {
+          return JSON.parse(text.trim() || '{}') as unknown; // blank = no overrides
+        } catch {
+          ctx.addIssue({ code: 'custom', message: 'must be a JSON object' });
+          return z.NEVER;
+        }
+      })
+      .pipe(z.record(z.string(), z.number().int().min(1).max(1_000_000))),
     /** Number of proxy hops in front of the gateway (Caddy = 1). */
     TRUST_PROXY_HOPS: z.coerce.number().int().min(0).default(0),
     SHUTDOWN_GRACE_MS: z.coerce.number().int().min(0).default(25_000),

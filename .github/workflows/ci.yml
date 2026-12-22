@@ -64,6 +64,9 @@ jobs:
       - name: Migrate
         run: pnpm db:migrate
 
+      - name: Seed prices
+        run: pnpm db:seed
+
       - name: Test
         run: pnpm test
 

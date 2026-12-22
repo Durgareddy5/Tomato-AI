@@ -148,6 +148,19 @@ const chatRequestSchema = z
         message: 'Only text output is supported.',
       });
     }
+    // Both are the same limit (max_tokens is OpenAI's older name). Two
+    // different values have no single meaning, so we refuse to guess.
+    if (
+      body.max_tokens !== undefined &&
+      body.max_completion_tokens !== undefined &&
+      body.max_tokens !== body.max_completion_tokens
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['max_completion_tokens'],
+        message: `max_tokens (${body.max_tokens}) and max_completion_tokens (${body.max_completion_tokens}) differ; send one of them, or the same value in both.`,
+      });
+    }
     if (body.stream_options && body.stream !== true) {
       ctx.addIssue({
         code: 'custom',

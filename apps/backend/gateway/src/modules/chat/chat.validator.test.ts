@@ -76,6 +76,26 @@ describe('validateChatRequest', () => {
     ).toBe(400);
   });
 
+  it('accepts max_tokens, max_completion_tokens, or both when they agree; 400 when they differ', () => {
+    expect(validateChatRequest({ ...base, max_tokens: 50 }).max_tokens).toBe(50);
+    expect(validateChatRequest({ ...base, max_completion_tokens: 50 }).max_completion_tokens).toBe(
+      50,
+    );
+    expect(validateChatRequest({ ...base, max_tokens: 50, max_completion_tokens: 50 })).toEqual({
+      ...base,
+      max_tokens: 50,
+      max_completion_tokens: 50,
+    });
+    const e = errorOf({ ...base, max_tokens: 50, max_completion_tokens: 60 });
+    expect(e.status).toBe(400);
+    expect(e.param).toBe('max_completion_tokens');
+    expect(e.message).toMatch(/max_tokens \(50\) and max_completion_tokens \(60\) differ/);
+    // null means "not set", so it never conflicts.
+    expect(
+      validateChatRequest({ ...base, max_tokens: 50, max_completion_tokens: null }).max_tokens,
+    ).toBe(50);
+  });
+
   it('rejects a non-object body', () => {
     expect(errorOf([1, 2]).status).toBe(400);
     expect(errorOf(undefined).status).toBe(400);

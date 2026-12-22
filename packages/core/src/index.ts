@@ -7,3 +7,5 @@ export * from './errors/body-parser';
 export * from './contract';
 export * from './config-events';
 export * from './errors/validation';
+export * from './money/decimal';
+export * from './money/cost';
