@@ -65,7 +65,11 @@ describe.skipIf(!hasInfra)('trace consumer (real Redis + Postgres)', () => {
       `${TEST_SCOPE}-%`,
     ]);
     await pool.end();
-    const keys = [...streams, ...streams.map(deadLetterStream)];
+    const keys = [
+      ...streams,
+      ...streams.map(deadLetterStream),
+      ...streams.map((s) => `${s}:stats`),
+    ];
     if (keys.length > 0) await redis.del(...keys);
     await Promise.all([redis.quit(), blockingRedis.quit()]);
   });
@@ -90,6 +94,7 @@ describe.skipIf(!hasInfra)('trace consumer (real Redis + Postgres)', () => {
         blockMs: 50,
         claimIdleMs: over.claimIdleMs ?? 60_000,
         retentionDays: 30,
+        statsKey: `${stream}:stats`, // never the real traces:stats
         ...(over.now && { now: over.now }),
       });
     const c = consumer();
@@ -311,6 +316,10 @@ describe.skipIf(!hasInfra)('trace consumer (real Redis + Postgres)', () => {
       'not a valid trace event',
       expect.stringMatching(/^arrival time .* is in the future$/),
     ]);
+    expect(await redis.hgetall(`${stream}:stats`)).toEqual({
+      worker_dropped: '0',
+      worker_dead_lettered: '3',
+    });
     expect(await redis.xlen(stream)).toBe(0);
   });
 
@@ -324,6 +333,7 @@ describe.skipIf(!hasInfra)('trace consumer (real Redis + Postgres)', () => {
     expect(await traceRow(old.requestId)).toEqual([]);
     expect(await redis.xlen(stream)).toBe(0);
     expect(await redis.exists(deadLetterStream(stream))).toBe(0);
+    expect(await redis.hget(`${stream}:stats`, 'worker_dropped')).toBe('1');
   });
 
   it('the database is down: nothing is acknowledged; the batch is retried later, once', async () => {

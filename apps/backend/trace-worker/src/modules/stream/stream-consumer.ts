@@ -44,6 +44,11 @@ export interface StreamConsumerOptions {
   claimIdleMs: number;
   /** Cap on the dead-letter stream (MAXLEN ~); omitted = keep every dead letter. */
   deadLetterMaxLen?: number;
+  /**
+   * A hash where dropped and dead-lettered entries are counted
+   * (worker_dropped, worker_dead_lettered), for pipeline health (§10.6).
+   */
+  statsKey?: string;
 }
 
 export interface BatchResult {
@@ -139,6 +144,22 @@ export class StreamConsumer<T> {
   }
 
   private async process(entries: StreamEntry[]): Promise<BatchResult> {
+    const result = await this.writeEntries(entries);
+    if (this.o.statsKey && result.dropped + result.deadLettered > 0) {
+      // Best effort: a count must never fail a batch that is already written.
+      await this.o.redis
+        .multi()
+        .hincrby(this.o.statsKey, 'worker_dropped', result.dropped)
+        .hincrby(this.o.statsKey, 'worker_dead_lettered', result.deadLettered)
+        .exec()
+        .catch((error: unknown) =>
+          this.o.logger.warn({ err: error }, `${this.handler.name}: could not update stats`),
+        );
+    }
+    return result;
+  }
+
+  private async writeEntries(entries: StreamEntry[]): Promise<BatchResult> {
     const result: BatchResult = { written: 0, deadLettered: 0, dropped: 0, pending: 0 };
     if (entries.length === 0) return result;
 

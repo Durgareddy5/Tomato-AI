@@ -3,8 +3,11 @@ import type { Logger } from '@tomato/observability';
 import { configuredRealProviders } from '@tomato/providers';
 import { ConfigPublisher } from './common/events/config-publisher';
 import type { ControlPlaneEnv } from './config/env';
+import { AnalyticsRepository } from './modules/analytics/analytics.repository';
+import { PipelineHealth } from './modules/analytics/pipeline-health';
 import { ApiKeysService } from './modules/api-keys/api-keys.service';
 import { TeamsService } from './modules/teams/teams.service';
+import { TracesRepository } from './modules/traces/traces.repository';
 
 export function createContainer(env: ControlPlaneEnv, logger: Logger) {
   const pg = createPgPool({
@@ -22,6 +25,9 @@ export function createContainer(env: ControlPlaneEnv, logger: Logger) {
     redis,
     apiKeys,
     teams,
+    analytics: new AnalyticsRepository(pg),
+    traces: new TracesRepository(pg),
+    pipeline: new PipelineHealth({ redis, db: pg }),
     providers: configuredRealProviders({
       groqApiKey: env.GROQ_API_KEY,
       geminiApiKey: env.GEMINI_API_KEY,

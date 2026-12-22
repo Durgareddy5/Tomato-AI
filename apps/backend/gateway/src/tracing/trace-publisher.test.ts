@@ -29,6 +29,14 @@ class FakeRedis {
   down = false;
   failAt: number | undefined;
   readonly entries: string[][] = [];
+  readonly stats = new Map<string, number>();
+
+  async hincrby(key: string, field: string, by: number): Promise<number> {
+    if (this.down) throw new Error('Connection is closed.');
+    const k = `${key}.${field}`;
+    this.stats.set(k, (this.stats.get(k) ?? 0) + by);
+    return this.stats.get(k)!;
+  }
 
   async xadd(...args: Array<string | number>): Promise<string> {
     if (this.down) throw new Error('Connection is closed.');
@@ -145,9 +153,35 @@ describe('RedisTracePublisher', () => {
     expect(publisher.stats()).toMatchObject({ buffered: 3, dropped: 2 });
     expect(lines.filter((l) => String(l.msg).startsWith('trace buffer full'))).toHaveLength(1);
 
+    expect(redis.stats.size).toBe(0); // Redis is down: nothing reported yet
+
     redis.down = false;
     await publisher.flush();
     expect(requestIds(redis)).toEqual(sent.slice(2).map((e) => e.requestId)); // the newest 3
+    // Once Redis answers, the loss is reported for pipeline health, once.
+    expect(redis.stats.get('traces:stats.gateway_dropped')).toBe(2);
+    publisher.publish(event());
+    await settle();
+    expect(redis.stats.get('traces:stats.gateway_dropped')).toBe(2);
+  });
+
+  it('a failed loss report is kept and sent with the next one (never lost, never doubled)', async () => {
+    const { redis, publisher } = setup({ bufferSize: 1 });
+    redis.down = true;
+    for (let i = 0; i < 3; i++) publisher.publish(event()); // 2 dropped
+    await settle();
+
+    // The flush succeeds but the report fails: e.g. Redis drops again in between.
+    redis.down = false;
+    const hincrby = redis.hincrby.bind(redis);
+    redis.hincrby = () => Promise.reject(new Error('Connection is closed.'));
+    await publisher.flush();
+    expect(redis.stats.size).toBe(0);
+
+    redis.hincrby = hincrby;
+    publisher.publish(event()); // the next successful publish reports
+    await settle();
+    expect(redis.stats.get('traces:stats.gateway_dropped')).toBe(2);
   });
 
   it('a flush that half-succeeds keeps what failed for the next try (no event lost)', async () => {
@@ -180,5 +214,16 @@ describe('RedisTracePublisher', () => {
     expect(
       lines.some((l) => l.msg === 'traces still buffered at shutdown: lost' && l.lost === 2),
     ).toBe(true);
+  });
+
+  it('close() with Redis up after an outage: the traces are sent, nothing counted as lost', async () => {
+    const { redis, publisher } = setup();
+    redis.down = true;
+    publisher.publish(event());
+    await settle();
+    redis.down = false;
+    await publisher.close();
+    expect(redis.entries).toHaveLength(1);
+    expect(redis.stats.size).toBe(0);
   });
 });

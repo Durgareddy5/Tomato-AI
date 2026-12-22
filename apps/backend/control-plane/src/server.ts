@@ -15,6 +15,9 @@ const app = createApp({
   logger,
   teams: container.teams,
   apiKeys: container.apiKeys,
+  analytics: container.analytics,
+  traces: container.traces,
+  pipeline: container.pipeline,
   adminToken: env.ADMIN_TOKEN,
   evalHooks: {
     enabled: env.ENABLE_EVAL_HOOKS,

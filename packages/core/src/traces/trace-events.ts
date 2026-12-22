@@ -21,6 +21,21 @@ export const TRACE_STREAM = 'traces';
 export const TRACE_EVENT_FIELD = 'e';
 export const TRACE_EVENT_VERSION = 1;
 
+/**
+ * Hash of running totals of traces lost on the way (§10.6 pipeline
+ * health), so losses are visible instead of only logged:
+ * - gateway_dropped: dropped by a gateway's buffer while Redis was down
+ *   (reported once Redis answers again), or still buffered at shutdown;
+ * - worker_dropped: entries the worker skipped (older than retention);
+ * - worker_dead_lettered: entries moved to `traces:dead`.
+ */
+export const TRACE_STATS_KEY = 'traces:stats';
+export const TRACE_STATS_FIELDS = [
+  'gateway_dropped',
+  'worker_dropped',
+  'worker_dead_lettered',
+] as const;
+
 /** Outcome of the request as the client saw it (§10.1). */
 export const TRACE_STATUSES = [
   'success',

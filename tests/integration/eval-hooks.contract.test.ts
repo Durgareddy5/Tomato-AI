@@ -23,6 +23,9 @@ import { createApp as createControlPlane } from '../../apps/backend/control-plan
 import { ConfigPublisher } from '../../apps/backend/control-plane/src/common/events/config-publisher';
 import { ApiKeysService } from '../../apps/backend/control-plane/src/modules/api-keys/api-keys.service';
 import { TeamsService } from '../../apps/backend/control-plane/src/modules/teams/teams.service';
+import { AnalyticsRepository } from '../../apps/backend/control-plane/src/modules/analytics/analytics.repository';
+import { PipelineHealth } from '../../apps/backend/control-plane/src/modules/analytics/pipeline-health';
+import { TracesRepository } from '../../apps/backend/control-plane/src/modules/traces/traces.repository';
 import { createApp as createGateway } from '../../apps/backend/gateway/src/app';
 import { RedisBudgetStore } from '../../apps/backend/gateway/src/billing/budget-store';
 import { ConfigSubscriber } from '../../apps/backend/gateway/src/config/config-subscriber';
@@ -64,7 +67,16 @@ describe.skipIf(!hasInfra)('Phase 2: eval hooks, admin API, instant revocation',
     const publisher = new ConfigPublisher(redis, silent);
     const apiKeys = new ApiKeysService(pg, PEPPER, publisher);
     const teams = new TeamsService(pg, apiKeys, publisher);
-    const base = { logger: silent, teams, apiKeys, adminToken: ADMIN, readinessChecks: {} };
+    const base = {
+      logger: silent,
+      teams,
+      apiKeys,
+      analytics: new AnalyticsRepository(pg),
+      traces: new TracesRepository(pg),
+      pipeline: new PipelineHealth({ redis, db: pg }),
+      adminToken: ADMIN,
+      readinessChecks: {},
+    };
     cp = await listen(
       createControlPlane({
         ...base,

@@ -1,4 +1,4 @@
-import { parseTraceEvent, TRACE_EVENT_FIELD, type TraceEvent } from '@tomato/core';
+import { parseTraceEvent, TRACE_EVENT_FIELD, TRACE_STATS_KEY, type TraceEvent } from '@tomato/core';
 import type { Redis } from '@tomato/db';
 import type { Logger } from '@tomato/observability';
 import type { RunInTransaction } from '../ledger/ledger-consumer';
@@ -28,6 +28,8 @@ export interface TraceConsumerOptions {
   claimIdleMs: number;
   /** Traces older than this many days are not stored (their partitions are dropped). */
   retentionDays: number;
+  /** Where drops and dead letters are counted (default traces:stats). */
+  statsKey?: string;
   now?: () => number;
 }
 
@@ -48,7 +50,12 @@ export class TraceConsumer extends StreamConsumer<TraceEvent> {
   constructor(o: TraceConsumerOptions) {
     const now = o.now ?? Date.now;
     super(
-      { ...o, group: o.group ?? TRACE_GROUP, deadLetterMaxLen: TRACE_DEAD_LETTER_MAX_LEN },
+      {
+        ...o,
+        group: o.group ?? TRACE_GROUP,
+        deadLetterMaxLen: TRACE_DEAD_LETTER_MAX_LEN,
+        statsKey: o.statsKey ?? TRACE_STATS_KEY,
+      },
       {
         name: 'trace writer',
         decode(fields) {

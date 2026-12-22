@@ -1,4 +1,10 @@
-import { encodeTraceEvent, TRACE_EVENT_FIELD, TRACE_STREAM, type TraceEvent } from '@tomato/core';
+import {
+  encodeTraceEvent,
+  TRACE_EVENT_FIELD,
+  TRACE_STATS_KEY,
+  TRACE_STREAM,
+  type TraceEvent,
+} from '@tomato/core';
 import type { Redis } from '@tomato/db';
 import type { Logger } from '@tomato/observability';
 
@@ -17,6 +23,8 @@ export interface TracePublisherStats {
 export interface TracePublisherOptions {
   logger: Logger;
   stream?: string;
+  /** Where losses are counted (default traces:stats). */
+  statsKey?: string;
   /** Approximate stream cap (XADD MAXLEN ~): traces may be trimmed, never block. */
   maxLen?: number;
   /** In-memory buffer while Redis is unreachable. */
@@ -36,9 +44,14 @@ export interface TracePublisherOptions {
  * answers again (on the next successful publish, or by a timer). A flush
  * that half-succeeds may resend a few events: harmless, the worker's insert
  * is idempotent on (request_id, created_at).
+ *
+ * Losses are reported, not only logged: once Redis answers again, the
+ * count of dropped traces is added to `traces:stats` (gateway_dropped),
+ * which the pipeline-health API shows (§10.6).
  */
 export class RedisTracePublisher implements TraceSink {
   private readonly stream: string;
+  private readonly statsKey: string;
   private readonly maxLen: number;
   private readonly bufferSize: number;
   private readonly flushBatch: number;
@@ -47,12 +60,15 @@ export class RedisTracePublisher implements TraceSink {
   private flushing = false;
   private published = 0;
   private dropped = 0;
+  /** Drops not yet added to traces:stats (Redis was down when they happened). */
+  private unreported = 0;
 
   constructor(
     private readonly redis: Redis,
     private readonly o: TracePublisherOptions,
   ) {
     this.stream = o.stream ?? TRACE_STREAM;
+    this.statsKey = o.statsKey ?? TRACE_STATS_KEY;
     this.maxLen = o.maxLen ?? 1_000_000;
     this.bufferSize = o.bufferSize ?? 5_000;
     this.flushBatch = o.flushBatch ?? 100;
@@ -65,7 +81,9 @@ export class RedisTracePublisher implements TraceSink {
     this.redis.xadd(...this.xaddArgs(payload)).then(
       () => {
         this.published += 1;
-        if (this.buffer.length > 0) void this.flush(); // Redis is back
+        if (this.buffer.length > 0)
+          void this.flush(); // Redis is back
+        else void this.reportLosses();
       },
       () => this.enqueue(payload),
     );
@@ -92,6 +110,7 @@ export class RedisTracePublisher implements TraceSink {
         this.published += sent;
         if (sent < batch.length) return;
       }
+      await this.reportLosses();
     } catch {
       // Still unreachable: the timer tries again.
     } finally {
@@ -105,6 +124,24 @@ export class RedisTracePublisher implements TraceSink {
     await this.flush();
     if (this.buffer.length > 0) {
       this.o.logger.warn({ lost: this.buffer.length }, 'traces still buffered at shutdown: lost');
+      this.unreported += this.buffer.length;
+    }
+    await this.reportLosses(); // best effort: Redis is probably still down
+  }
+
+  /**
+   * Adds the unreported drops to traces:stats. The count is taken (and
+   * zeroed) before the call, so two reports never count the same drops;
+   * a failed report puts it back for the next one. Never throws.
+   */
+  private async reportLosses(): Promise<void> {
+    if (this.unreported === 0) return;
+    const count = this.unreported;
+    this.unreported = 0;
+    try {
+      await this.redis.hincrby(this.statsKey, 'gateway_dropped', count);
+    } catch {
+      this.unreported += count;
     }
   }
 
@@ -117,6 +154,7 @@ export class RedisTracePublisher implements TraceSink {
     if (this.buffer.length >= this.bufferSize) {
       this.buffer.shift();
       this.dropped += 1;
+      this.unreported += 1;
       // The first loss, then one line per 1000: visible, but no log flood.
       if (this.dropped === 1 || this.dropped % 1000 === 0) {
         this.o.logger.warn(

@@ -682,6 +682,28 @@ session abc · "refund order 12345" · 8.1 s
 - Time windows: 15 min · 1 h · 24 h · 7 d. Every chart drills down to the matching traces, and every trace to its session waterfall.
 - **Pipeline health is shown too:** queue lag (`XINFO GROUPS` / `XPENDING`), traces/s, `traces_dropped`, and a "data delayed by N s" banner when the worker falls behind.
 
+#### Analytics API (control plane, `modules/analytics`, `modules/traces`)
+
+Admin token on every route (per route, so unknown `/api/*` paths stay 404). JSON in snake_case. Every answer names its exact `window` (`from`, `to`), so a chart and its drill-down (`GET /api/traces?from=…&to=…`) show the same requests. Windows: `15m`, `1h` (default), `24h`, `7d`; `from` is floored to the minute (time series: to the bucket).
+
+| Endpoint | Source | Returns |
+|---|---|---|
+| `GET /api/analytics/metrics?window&group_by=team\|provider\|model\|route&team_id&provider&model&route` | Rollups | Per group (or overall): requests, successes, errors `{client_4xx, rate_limited_429, server_5xx, client_aborted}`, `error_rate`, `server_error_rate`, `fallback_rate`, streams, tokens, latency `avg/p50/p95/p99`, TTFT and overhead `p50/p95/p99`. Teams come with their name |
+| `GET /api/analytics/timeseries?window&filters` | Rollups | The same metrics per bucket (1 min up to `1h`, 15 min for `24h`, 1 h for `7d`), empty buckets included, so charts have no gaps |
+| `GET /api/analytics/spend?window&group_by=team\|provider\|model\|kind&team_id` | **Ledger** | Total, per group, per bucket: exact ₹ as a decimal string (all kinds, adjustments included), requests charged, tokens. `team_id: null` = the platform account |
+| `GET /api/analytics/providers?window&team_id` | Attempt rows | Per provider and model: attempts, `calls` (reached the provider), ok, failed, `error_rate` = failed ÷ calls, `rescued` (failed calls whose request still succeeded), `not_called {chaos, budget, probe_busy}`, every outcome's count, exact p50/p95 of successful calls |
+| `GET /api/traces?from&to\|window&team_id&status&provider&model&route&session_id&trace_id&min_latency_ms&limit&cursor` | Traces | Newest first, ≤ 200 per page, `next_cursor` (keyset on `(created_at, request_id)`: no skipped or repeated rows as traces arrive). Default range: 24 h, or the whole retention when looking up a `trace_id` or `session_id`; at most 31 days |
+| `GET /api/traces/:requestId` | Traces | The full row, its attempts in order, every request of the same `trace_id` (an agent's calls) and its spans: the waterfall. Unknown id: 404 `trace_not_found` |
+| `GET /api/analytics/pipeline` | Redis + Postgres | Per stream (`traces`, `usage`): entries waiting, age of the oldest, consumer groups (consumers, pending, lag), dead letters; losses (`traces:stats`); last trace stored; traces/s over the last 5 complete minutes; `status` `ok` · `delayed` (> 30 s) · `redis_unreachable` |
+
+- **Money comes from the ledger, never from traces:** traces may be dropped under pressure (bounded stream and buffer), the ledger never is. The rollups carry no ₹ in the API for that reason.
+- **Definitions:** `error_rate` counts every failed request (4xx, 429, 5xx) over all requests; client aborts are not errors. `server_error_rate` is the final failures (5xx, including streams broken after their 200). `fallback_rate` is the share served by another model than the plan's first. Latency percentiles count successes only (§10.4).
+- **A provider's real error rate** is over the calls that reached it: an `X-Tomato-Chaos` test (`chaos`), our budget refusing an attempt (`budget`) or a busy breaker probe (`probe_busy`) is never blamed on the provider. `rescued` shows the failures a retry or fallback hid from the client.
+- **Percentiles:** metrics merge the rollup histograms inside Postgres (`obs.sum_counts`, migration 007), so one array per group is sent, not every minute row; read within 9.05% (§10.4). Provider call latency is exact (`percentile_cont` on the raw attempt rows).
+- **"Data delayed by N s"** is measured on the data itself: the workers delete an entry once it is committed, so the oldest entry still in a stream is the oldest not yet in Postgres, and its id is the time it was added. A stopped worker shows as growing delay, whatever its consumer state says. Redis is asked with a 1 s deadline, so a dead Redis is reported, not waited for.
+- **Losses are counted, not only logged** (`traces:stats`): `gateway_dropped` (a gateway's buffer was full while Redis was down; reported once Redis answers, a failed report is retried, never doubled), `worker_dropped` (older than retention) and `worker_dead_lettered`.
+- **Safety:** every parameter is validated before SQL (a repeated parameter is a 400); values are always bound parameters, and grouping columns come from a fixed list, never from the request.
+
 ### 10.7 Live metrics endpoint (future scope)
 **Not built in this submission; future scope** (also listed in the README). The plan: the gateway exposes Prometheus-format **`/metrics`** (`prom-client`, in-memory counters only, so nothing is added to the hot path): requests, in-flight streams, cache hits, breaker states, provider errors, trace-buffer size. Our own dashboard (§10.6, fed by the trace pipeline and the analytics API) covers the brief; `/metrics` would make Grafana or alerting an easy add-on.
 
@@ -920,7 +942,7 @@ Migration 006. Written only by the trace worker, from the `traces` stream.
 - **Partition key in unique constraints:** Postgres requires the partition key in every unique constraint on a partitioned table, so it is part of each PK. `created_at` comes from the event itself, so a redelivered message has the same value and `ON CONFLICT DO NOTHING` still removes the duplicate.
 - **No default partition:** rows in one would block creating their day's partition later. A row for a day without a partition is refused.
 - **Partition upkeep:** `obs.ensure_day_partitions(day)` creates the day's partition of all three tables. Existing partitions are skipped without locking anything (creating one locks the parent table). Two workers racing for the same day are serialized by an advisory lock, and "already exists" counts as done; a re-check alone isn't enough (inside one function call the catalog lookup can miss the other worker's new table), which an integration test of the race reproduces. The migration creates yesterday to two days ahead; the worker keeps creating them ahead. `obs.drop_partitions_before(cutoff)` drops whole days (retention 30 days).
-- **Rollups:** an `UPSERT` adds counters, and `obs.add_counts` adds the histogram arrays element by element. Percentiles for any window come from the merged histograms (§10.4). Kept 90 days (`ROLLUP_RETENTION_DAYS`), deleted in batches; raw traces 30 days (`TRACE_RETENTION_DAYS`).
+- **Rollups:** an `UPSERT` adds counters, and `obs.add_counts` adds the histogram arrays element by element; the aggregate `obs.sum_counts` (migration 007) merges a window's histograms inside a query. Percentiles for any window come from the merged histograms (§10.4). Kept 90 days (`ROLLUP_RETENTION_DAYS`), deleted in batches; raw traces 30 days (`TRACE_RETENTION_DAYS`).
 - **Schema = database:** every bound of the trace event schema (`integer` counts, `max_tokens > 0`, ₹ with at most 16 decimals and 12 digits before the point) matches a column, so an event the gateway validated always inserts.
 
 ### 13.6 `refund`: mock business application
@@ -960,6 +982,7 @@ customers ──< orders ──< refunds (unique order_id)
 | `negkey:{hash}` | String | Negative cache for invalid keys | 60 s |
 | `traces` | Stream (field `e`: versioned JSON trace event, `@tomato/core` `trace-events.ts`), consumer group `trace-workers` | One event per gateway request → `obs.traces` / `trace_attempts` / rollups. May be dropped under pressure: observability, not money | MAXLEN ~1e6 (gateway); deleted after commit (worker) |
 | `traces:dead` | Stream | Trace entries that can never be written (invalid, a broken clock, a permanent data error), with the reason | MAXLEN ~10,000 |
+| `traces:stats` | Hash (`gateway_dropped`, `worker_dropped`, `worker_dead_lettered`) | Running totals of traces lost on the way, shown by `GET /api/analytics/pipeline` | None |
 | `usage` | Stream (field `e`: versioned JSON event), consumer group `ledger-writers` | Reserve, settle and expire events, appended inside the budget Lua scripts → `usage_reservations` / `usage_ledger`. **Never sampled, never dropped**: an entry is deleted (`XACK` + `XDEL`) only after its rows are committed | Deleted after commit |
 | `usage:dead` | Stream | Usage entries that can never be written (invalid, or a permanent data error), kept with the reason for an operator | None |
 | `config:snapshot` | String (versioned JSON) | Full configuration snapshot written by the control plane; gateway replicas start from it even if Postgres is down | n/a |
@@ -988,7 +1011,7 @@ customers ──< orders ──< refunds (unique order_id)
 | All providers | 502 with the attempt chain recorded in the trace |
 | Redis | Cache skipped; rate limiting falls back to an in-process limiter (each replica allows `floor(rpm / GATEWAY_REPLICAS)`, at least 1); **budgets fail closed**: a team with a budget gets `503 budget_unavailable` until Redis is back, a team without one keeps working; if Redis fails between a request's reservation and its settle, the charge is written straight to the Postgres ledger (`ledger_direct`); traces buffered in memory; breaker state kept per process; PII uses `mask` mode (fail closed) |
 | Postgres | Gateway serves from in-memory config; semantic vector lookup skipped; PII restore audit buffered; the trace worker waits: usage and trace events stay in their streams (unacknowledged) and are written when Postgres is back (traces older than retention by then are dropped and counted); budgets keep working, since counters are in Redis |
-| Control plane | Gateway unaffected |
+| Control plane | Gateway unaffected. Its pipeline-health endpoint answers `redis_unreachable` within 1 s when Redis is down; the other analytics endpoints need only Postgres |
 | Trace worker | The streams accumulate and drain when the worker restarts. Entries a crashed worker had read but not written are reclaimed by another (`XAUTOCLAIM`, after 60 s); an entry that can never be written goes to `usage:dead` or `traces:dead` instead of blocking the rest |
 
 ---
@@ -1187,6 +1210,10 @@ Lets external AI agents interact with the platform through MCP tools.
   - Traces are observability, not money: under pressure they can be dropped (bounded stream and gateway buffer, capped dead letters). The rollups' ₹ is therefore a trend, not the bill; spend and invoices come from the ledger (§7.2).
   - A trace that arrives exactly while another worker, whose clock is a little ahead, drops its 30-day-old partition is dead-lettered instead of dropped. Harmless: it was at the edge of retention anyway.
   - Rollup minutes are by arrival time, so a long request counts in the minute it arrived, not the one it finished in.
+- **Analytics API:**
+  - Admin token only, like the rest of the admin API; per-team roles arrive with the admin UI (Phase 11).
+  - Built for this platform's scale: a `7d` metrics query sums up to 10,080 minute rows per group, and provider health reads the raw attempt rows. At much larger volume, hourly rollups or ClickHouse (§10.3) take over; the API shape stays.
+  - Looking up a trace by request id alone probes each daily partition's primary key (about 31 index lookups).
 
 ---
 
