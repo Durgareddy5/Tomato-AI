@@ -203,6 +203,7 @@ export class ChatService {
         attempt(spec, c, withCap(req, capFor.get(spec.id)!)),
       );
       const cap = capFor.get(served.spec.id)!;
+      billing.served(served.spec, pricing.priceAt(served.spec, nowMs), withCap(req, cap));
       Object.assign(ctx.outcome, {
         provider: served.spec.provider,
         model: served.spec.id,

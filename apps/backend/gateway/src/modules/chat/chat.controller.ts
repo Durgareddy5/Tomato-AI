@@ -8,6 +8,7 @@ import { SseWriter } from '../../streaming/sse-writer';
 import { parseRoutingHeaders, type RoutingHeaderOptions } from './chat.headers';
 import type { ChatService, Served } from './chat.service';
 import { validateChatRequest } from './chat.validator';
+import { detectTruncation, StreamRecorder, toolArgumentsOf } from './truncation';
 
 /** HTTP side of POST /v1/chat/completions: parse, call the service, write the response. */
 export class ChatController {
@@ -38,7 +39,18 @@ export class ChatController {
     if (!body.stream) {
       const served = await this.service.complete(body, call, ctx, routing);
       const { completion, droppedParams } = served.value;
-      res.set(responseHeaders(served, droppedParams)).json(completion);
+      const truncated = detectTruncation(
+        completion.choices[0]?.finish_reason,
+        body,
+        toolArgumentsOf(completion),
+      );
+      if (truncated) ctx.outcome.truncated = truncated;
+      res
+        .set({
+          ...responseHeaders(served, droppedParams),
+          ...(truncated && { 'x-tomato-truncated': truncated }),
+        })
+        .json(completion);
       ctx.timings.overhead = ctx.elapsed() - (ctx.timings.provider ?? 0);
       return;
     }
@@ -48,12 +60,17 @@ export class ChatController {
     const { spec, stream, iterator, first } = served.value;
     const writer = new SseWriter(res, { headers: responseHeaders(served, stream.droppedParams) });
     writer.start();
+    // What reached the client: the estimate if the provider's usage never
+    // arrives (disconnect), and the input for truncation detection.
+    const recorder = new StreamRecorder();
+    if (ctx.billing) ctx.billing.completionText = () => recorder.text();
 
     try {
       let next = first;
       t = performance.now();
       while (!next.done) {
         await writer.send(next.value);
+        recorder.record(next.value);
         if (ctx.timings.gateway_ttft === undefined) {
           ctx.timings.gateway_ttft = ctx.elapsed();
           ctx.timings.overhead_ttft = ctx.timings.gateway_ttft - (ctx.timings.provider_ttft ?? 0);
@@ -92,6 +109,9 @@ export class ChatController {
       ctx.timings.stream = performance.now() - t;
       ctx.outcome.usage = stream.usage;
       ctx.outcome.finishReason = stream.finishReason;
+      // Headers are long gone in a stream: truncation goes to the trace only.
+      const truncated = detectTruncation(stream.finishReason, body, recorder.toolArguments());
+      if (truncated) ctx.outcome.truncated = truncated;
       await iterator.return?.(); // releases the upstream socket if we stopped early
     }
   };

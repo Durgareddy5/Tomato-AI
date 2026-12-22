@@ -3,7 +3,8 @@ import type { Logger } from '@tomato/observability';
 import type { Usage } from '@tomato/providers';
 import type { NextFunction, Request, Response } from 'express';
 import type { CapSource } from '../../billing/affordability';
-import type { BillingSession } from '../../billing/billing-session';
+import type { BillingOutcome, BillingSession } from '../../billing/billing-session';
+import type { Truncation } from '../../modules/chat/truncation';
 import type { AttemptRecord } from '../../resilience/failover';
 import type { RoutePlan } from '../../routing/router';
 
@@ -43,6 +44,10 @@ export interface RequestOutcome {
   maxTokens?: { value: number; source: CapSource };
   usage?: Usage;
   finishReason?: string | null;
+  /** The output cap cut the answer short, and what it cut (§7.2). */
+  truncated?: Truncation;
+  /** What was charged to the team, from the provider's usage or an estimate (§7.2, §7.3). */
+  billing?: BillingOutcome;
   errorKind?: string;
   /** Client went away before the response finished. */
   clientClosed?: boolean;
@@ -70,9 +75,11 @@ const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{8,128}$/;
  * request *finalizer*: a function that runs exactly once, when the response
  * finished or the connection closed, whichever comes first (§10.3).
  *
- * Phase 1 logs one summary line. Later phases hang the off-hot-path work
- * here: budget settle, cache write, trace publish, shadow traffic. Doing it
- * in one place guarantees exactly-once, even for aborted streams.
+ * It settles the request's budget (Phase 4; settle itself also waits for
+ * the handler, see BillingSession), then logs one summary line. Later
+ * phases hang more off-hot-path work here: cache write, trace publish,
+ * shadow traffic. Doing it in one place guarantees exactly-once, even for
+ * aborted streams.
  */
 export function requestContext(logger: Logger) {
   return (req: Request, res: Response, next: NextFunction) => {
@@ -99,19 +106,24 @@ export function requestContext(logger: Logger) {
         ctx.outcome.clientClosed = true;
         ctx.abort.abort(new Error('client closed connection'));
       }
-      logger.info(
-        {
-          requestId,
-          method: req.method,
-          path: req.path,
-          status: res.statusCode,
-          teamId: req.auth?.teamId,
-          keyPrefix: req.auth?.keyPrefix,
-          durationMs: Math.round(ctx.elapsed()),
-          timings: roundAll(ctx.timings),
-          ...ctx.outcome,
-        },
-        'request completed',
+      // Budget settle first (it needs the final usage), then one log line
+      // with the charge in it. Never rejects.
+      const settled = ctx.billing?.responseEnded() ?? Promise.resolve();
+      void settled.then(() =>
+        logger.info(
+          {
+            requestId,
+            method: req.method,
+            path: req.path,
+            status: res.statusCode,
+            teamId: req.auth?.teamId,
+            keyPrefix: req.auth?.keyPrefix,
+            durationMs: Math.round(ctx.elapsed()),
+            timings: roundAll(ctx.timings),
+            ...ctx.outcome,
+          },
+          'request completed',
+        ),
       );
     };
     res.once('finish', () => finalize('finish'));

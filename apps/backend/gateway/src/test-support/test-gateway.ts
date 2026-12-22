@@ -177,9 +177,12 @@ export async function startTestGateway(
     health: routing.health,
     latencySamples: routing.latencySamples,
     resetResilience: routing.resetResilience,
-    /** Waits for the finalizer line of a request (it runs after the response). */
+    /**
+     * Waits for the finalizer line of a request. It runs after the response,
+     * and after the budget settle (whose first estimate loads the tokenizer).
+     */
     async finalLog(requestId: string) {
-      for (let i = 0; i < 50; i++) {
+      for (let i = 0; i < 200; i++) {
         const line = logs.find((l) => l.requestId === requestId && l.msg === 'request completed');
         if (line) return line;
         await new Promise((r) => setTimeout(r, 10));
