@@ -1,10 +1,9 @@
-import { costOf, encodeUsageEvent, parseUsageEvent, toMicroInr } from '@tomato/core';
+import { budgetPeriods, costOf, encodeUsageEvent, parseUsageEvent, toMicroInr } from '@tomato/core';
 import type { Usage } from '@tomato/providers';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { BillingOutcome } from '../../billing/billing-session';
 import type { TeamBudgets } from '../../billing/budget-limits';
-import { budgetPeriods } from '../../billing/periods';
 import { TEST_USD_INR_RATE, testPriceId } from '../../test-support/catalog-prices';
 import { startTestGateway } from '../../test-support/test-gateway';
 
@@ -154,6 +153,7 @@ describe('the charge is the provider’s usage, exactly', () => {
       completionTokens: usage.completion_tokens,
     });
     expect(settle).toMatchObject({
+      reserved: true,
       microInr: expectedMicroInr(usage).toString(),
       tokens: usage.prompt_tokens + usage.completion_tokens,
       charge: {
@@ -179,6 +179,9 @@ describe('the charge is the provider’s usage, exactly', () => {
     const { teamId, key } = newTeam();
     const { requestId } = await chat(key);
     expect((await billingOf(requestId))?.status).toBe('settled');
+    const events = gw.budgetStore.events.filter((e) => e.teamId === teamId);
+    expect(events.map((e) => e.type)).toEqual(['settle']);
+    expect(events[0]).toMatchObject({ reserved: false });
     expect((await countersOf(teamId)).monthly.spentTokens).toBeGreaterThan(0);
   });
 });

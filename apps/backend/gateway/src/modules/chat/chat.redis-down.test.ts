@@ -1,3 +1,4 @@
+import { encodeUsageEvent, parseUsageEvent } from '@tomato/core';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { BillingOutcome } from '../../billing/billing-session';
 import type { TeamBudgets } from '../../billing/budget-limits';
@@ -28,6 +29,7 @@ beforeEach(() => {
   gw.resetResilience();
   gw.budgetSwitch.down = false;
   gw.budgetSwitch.downFrom = 'admit';
+  gw.ledgerDirect.failWith = undefined;
 });
 
 const monthly = (rupees: number): TeamBudgets => ({
@@ -90,13 +92,34 @@ describe('Redis down (fail closed for budgets)', () => {
     expect(log.attempts).toBeUndefined();
   });
 
-  it('a team without a budget is still served; its charge is logged as failed (reconciled later)', async () => {
-    const key = unlimitedKey();
+  it('a team without a budget is still served; its charge goes straight to the ledger', async () => {
+    const teamId = testUuid();
+    const key = gw.keys.add({ teamId, rpm: 1000 });
     gw.budgetSwitch.down = true;
     const r = await chat(key);
     expect(r.res.status).toBe(200);
-    const log = await gw.finalLog(r.requestId);
-    expect((log.billing as BillingOutcome).status).toBe('failed');
+    const billing = (await gw.finalLog(r.requestId)).billing as BillingOutcome;
+    expect(billing.status).toBe('ledger_direct');
+
+    const [event, ...more] = gw.ledgerDirect.events.filter((e) => e.teamId === teamId);
+    expect(more).toEqual([]);
+    // A valid settle event, exactly what the trace-worker would have written.
+    expect(parseUsageEvent(encodeUsageEvent(event!))).toEqual(event);
+    expect(event).toMatchObject({
+      type: 'settle',
+      requestId: r.requestId,
+      reserved: false,
+      charge: { pricingId: billing.pricingId, costInr: billing.costInr, estimated: false },
+    });
+  });
+
+  it('Redis and Postgres both down: served, and the charge is logged as failed', async () => {
+    const key = unlimitedKey();
+    gw.budgetSwitch.down = true;
+    gw.ledgerDirect.failWith = new Error('connect ECONNREFUSED 127.0.0.1:5432');
+    const r = await chat(key);
+    expect(r.res.status).toBe(200);
+    expect(((await gw.finalLog(r.requestId)).billing as BillingOutcome).status).toBe('failed');
   });
 
   it("per-key RPM falls back to this replica's share: rpm 4 with 2 replicas -> 2 per minute here", async () => {

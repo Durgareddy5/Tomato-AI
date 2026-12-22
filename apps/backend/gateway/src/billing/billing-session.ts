@@ -1,11 +1,23 @@
-import { costOf, Errors, toMicroInr, type BillableTokens, type UsageCharge } from '@tomato/core';
+import {
+  costOf,
+  Errors,
+  toMicroInr,
+  type BillableTokens,
+  type BudgetPeriods,
+  type UsageCharge,
+  type UsageEvent,
+} from '@tomato/core';
 import type { Logger } from '@tomato/observability';
 import type { ChatRequest, ModelSpec, Usage } from '@tomato/providers';
 import type { AffordableAttempt, BudgetHeadroom } from './affordability';
 import { hasLimits, type BudgetUsage, type TeamBudgets } from './budget-limits';
-import type { BudgetStore, RateLimitState } from './budget-store';
+import {
+  settleEvent,
+  type BudgetStore,
+  type RateLimitState,
+  type SettleInput,
+} from './budget-store';
 import { estimateTokens } from './estimate';
-import type { BudgetPeriods } from './periods';
 import type { PriceVersion } from './pricing-store';
 
 /**
@@ -37,9 +49,12 @@ export interface BillingOutcome {
    * settled: charged (and any reservation released); released: nothing
    * served, the reservation was given back; nothing: no reservation, no
    * charge; already_settled: a duplicate settle changed nothing;
-   * failed: the store could not be reached (reconciled later, §7.2).
+   * ledger_direct: the store (Redis) could not be reached, so the charge
+   * was written straight to the Postgres ledger, and reconciliation brings
+   * the Redis counters up to it (§7.2);
+   * failed: neither could be reached; the reservation expires by itself.
    */
-  status: 'settled' | 'released' | 'nothing' | 'already_settled' | 'failed';
+  status: 'settled' | 'released' | 'nothing' | 'already_settled' | 'ledger_direct' | 'failed';
   pricingId?: string;
   promptTokens?: number;
   cachedPromptTokens?: number;
@@ -49,6 +64,13 @@ export interface BillingOutcome {
   /** Provider usage was missing: tokens are an o200k estimate. */
   estimated?: boolean;
 }
+
+/**
+ * Writes a settle event straight to the Postgres ledger: the fallback when
+ * Redis cannot be reached (§7.2). Idempotent, so it is harmless if Redis
+ * did apply the settle before the connection broke.
+ */
+export type LedgerFallback = (event: UsageEvent) => Promise<void>;
 
 /** The parts of the request outcome the session reads and writes. */
 export interface BillingOutcomeHolder {
@@ -96,6 +118,7 @@ export class BillingSession {
     private readonly outcome: BillingOutcomeHolder,
     private readonly logger: Logger,
     private readonly now: () => number = Date.now,
+    private readonly ledgerFallback?: LedgerFallback,
   ) {}
 
   /** Whether any ₹ or token limit applies. Without one there is nothing to reserve against. */
@@ -202,14 +225,29 @@ export class BillingSession {
       this.outcome.billing = { status: 'nothing' };
       return;
     }
-    const fresh = await this.store.settle({
+    const input: SettleInput = {
       ...this.ids,
       requestAtMs: this.admission.admittedAtMs,
+      reserved: this.heldInStore,
       microInr: charge?.microInr ?? 0n,
       tokens: charge ? charge.tokens.promptTokens + charge.tokens.completionTokens : 0,
       ...(charge && { charge: charge.ledger }),
       periods: this.admission.periods,
-    });
+    };
+    let fresh: boolean;
+    try {
+      fresh = await this.store.settle(input);
+    } catch (error) {
+      // Nothing was charged: there is nothing to record (the reservation expires by itself).
+      if (!charge || !this.ledgerFallback) throw error;
+      await this.ledgerFallback(settleEvent(input, this.now()));
+      this.outcome.billing = { ...this.outcome.billing, status: 'ledger_direct' };
+      this.logger.warn(
+        { err: error, requestId: this.ids.requestId, teamId: this.ids.teamId },
+        'budget store unavailable at settle: charge written straight to the ledger',
+      );
+      return;
+    }
     const status = !fresh ? 'already_settled' : charge ? 'settled' : 'released';
     this.outcome.billing = { ...this.outcome.billing, status };
   }

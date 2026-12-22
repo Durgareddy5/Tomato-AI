@@ -71,6 +71,12 @@ export const usageEventSchema = z.discriminatedUnion('type', [
     keyId: z.uuid(),
     /** Admission time: the ledger row's created_at, so it lands in the right period. */
     requestAtMs: epochMs,
+    /**
+     * Whether this request held a reservation (teams without a budget reserve
+     * nothing). Lets the writer tell "no reservation" from "its reserve event
+     * has not been processed yet" when entries arrive out of order.
+     */
+    reserved: z.boolean(),
     microInr: digits,
     tokens: count,
     charge: usageChargeSchema.optional(),

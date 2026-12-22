@@ -1,10 +1,9 @@
-import { parseUsageEvent, type UsageCharge, type UsageEvent } from '@tomato/core';
+import { budgetPeriods, parseUsageEvent, type UsageCharge, type UsageEvent } from '@tomato/core';
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { testUuid } from '../test-support/test-ids';
 import { headroomOf, NO_BUDGETS, type TeamBudgets } from './budget-limits';
 import type { AdmitResult, BudgetStore } from './budget-store';
-import { budgetPeriods } from './periods';
 
 /**
  * One behaviour suite for every BudgetStore (in-memory and Redis). Both must
@@ -70,6 +69,7 @@ export function budgetStoreContract(
           ...team,
           requestId,
           requestAtMs: CONTRACT_T0,
+          reserved: true,
           microInr,
           tokens,
           ...(charge && { charge }),
@@ -279,6 +279,7 @@ export function budgetStoreContract(
             ...team,
             atMs: CONTRACT_T0 + 900,
             requestAtMs: CONTRACT_T0,
+            reserved: true,
             microInr: '2669',
             tokens: 123,
             charge,

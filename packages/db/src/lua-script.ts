@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { Redis } from '@tomato/db';
+import type { Redis } from './redis';
 
 /**
  * A Lua script run by SHA (cheap: the source is not resent), loaded once

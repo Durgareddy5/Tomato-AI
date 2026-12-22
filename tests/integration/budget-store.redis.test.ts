@@ -1,3 +1,4 @@
+import { budgetKeys, budgetPeriods } from '@tomato/core';
 import { createRedis } from '@tomato/db';
 import { randomUUID } from 'node:crypto';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -6,8 +7,7 @@ import {
   CONTRACT_T0,
   monthlyBudget,
 } from '../../apps/backend/gateway/src/billing/budget-store.contract';
-import { budgetKeys, RedisBudgetStore } from '../../apps/backend/gateway/src/billing/budget-store';
-import { budgetPeriods } from '../../apps/backend/gateway/src/billing/periods';
+import { RedisBudgetStore } from '../../apps/backend/gateway/src/billing/budget-store';
 import { TEST_UUID_PREFIX, testUuid } from '../../apps/backend/gateway/src/test-support/test-ids';
 import { hasInfra, integrationEnv } from './infra';
 
@@ -80,6 +80,7 @@ describe.skipIf(!hasInfra)('Redis budget store (real Redis, Lua)', () => {
       keyId,
       requestId: id,
       requestAtMs: CONTRACT_T0,
+      reserved: true,
       microInr: 3n,
       tokens: 3,
       periods,

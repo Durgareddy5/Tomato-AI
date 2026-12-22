@@ -18,6 +18,7 @@ const settle: UsageEvent = {
   keyId: API_KEY_ID,
   atMs: AT + 900,
   requestAtMs: AT,
+  reserved: true,
   microInr: '2669',
   tokens: 123,
   charge: {

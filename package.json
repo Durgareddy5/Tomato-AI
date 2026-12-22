@@ -23,7 +23,8 @@
     "dev:key": "tsx --env-file-if-exists=.env scripts/create-dev-key.ts",
     "dev:gateway": "pnpm --filter @tomato/gateway dev",
     "dev:mock-llm": "pnpm --filter @tomato/mock-llm dev",
-    "dev:control-plane": "pnpm --filter @tomato/control-plane dev"
+    "dev:control-plane": "pnpm --filter @tomato/control-plane dev",
+    "dev:trace-worker": "pnpm --filter @tomato/trace-worker dev"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

@@ -1,4 +1,4 @@
-import { createPgPool, createRedis } from '@tomato/db';
+import { createPgPool, createRedis, writeUsageEvent } from '@tomato/db';
 import type { Logger } from '@tomato/observability';
 import {
   ProviderRegistry,
@@ -10,6 +10,7 @@ import type { GatewayEnv } from './config/env';
 import { PgApiKeyRepository } from './modules/auth/api-key.repository';
 import { AuthService } from './modules/auth/auth.service';
 import type { RoutingHeaderOptions } from './modules/chat/chat.headers';
+import type { LedgerFallback } from './billing/billing-session';
 import { RedisBudgetStore } from './billing/budget-store';
 import { OutputCaps } from './billing/output-caps';
 import { PricingStore } from './billing/pricing-store';
@@ -83,6 +84,9 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
   // down, the admission middleware falls back (per-process RPM, fail closed
   // for teams with a budget); there is deliberately no in-memory budget store.
   const budgetStore = new RedisBudgetStore(redis);
+  // Redis down at settle: the charge goes straight to the ledger (insert-only,
+  // after the response, off the hot path), and reconciliation fixes the counters.
+  const ledgerFallback: LedgerFallback = (event) => writeUsageEvent(pg, event);
   const routingHeaders: RoutingHeaderOptions = {
     chaosEnabled: env.ENABLE_CHAOS_HEADER,
     // Exactly the list GET /api/eval/providers returns (§16).
@@ -102,6 +106,7 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
     authService,
     chatService,
     budgetStore,
+    ledgerFallback,
     routingHeaders,
     /** Loads what must be in memory before the first request. */
     async start() {

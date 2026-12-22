@@ -1,6 +1,5 @@
-import type { Redis } from '@tomato/db';
+import { LuaScript, type Redis } from '@tomato/db';
 import type { Logger } from '@tomato/observability';
-import { LuaScript } from '../shared/redis/lua-script';
 import {
   BREAKER,
   effectiveState,

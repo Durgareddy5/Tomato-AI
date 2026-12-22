@@ -13,6 +13,8 @@ describe('budgetPeriods (IST)', () => {
     expect(after.daily.id).toBe('2026-12-23');
     expect(iso(before.daily.endsAtMs)).toBe('2026-12-22T18:30:00.000Z');
     expect(iso(after.daily.endsAtMs)).toBe('2026-12-23T18:30:00.000Z');
+    expect(iso(before.daily.startsAtMs)).toBe('2026-12-21T18:30:00.000Z');
+    expect(iso(after.daily.startsAtMs)).toBe('2026-12-22T18:30:00.000Z');
   });
 
   it('the month and the year roll over at 00:00 IST on the 1st', () => {
@@ -22,6 +24,8 @@ describe('budgetPeriods (IST)', () => {
     expect([firstMoment.daily.id, firstMoment.monthly.id]).toEqual(['2027-01-01', '2027-01']);
     expect(iso(lastMoment.monthly.endsAtMs)).toBe('2026-12-31T18:30:00.000Z');
     expect(iso(firstMoment.monthly.endsAtMs)).toBe('2027-01-31T18:30:00.000Z');
+    expect(iso(lastMoment.monthly.startsAtMs)).toBe('2026-11-30T18:30:00.000Z'); // 1 Dec, 00:00 IST
+    expect(iso(firstMoment.monthly.startsAtMs)).toBe('2026-12-31T18:30:00.000Z'); // 1 Jan, 00:00 IST
   });
 
   it('handles February and leap years', () => {
@@ -37,6 +41,9 @@ describe('budgetPeriods (IST)', () => {
       ms += 37 * 60_000
     ) {
       const p = budgetPeriods(ms);
+      expect(p.daily.startsAtMs).toBeLessThanOrEqual(ms);
+      expect(p.monthly.startsAtMs).toBeLessThanOrEqual(p.daily.startsAtMs);
+      expect(p.daily.endsAtMs - p.daily.startsAtMs).toBe(86_400_000); // IST has no DST
       expect(p.daily.endsAtMs).toBeGreaterThan(ms);
       expect(p.daily.endsAtMs - ms).toBeLessThanOrEqual(86_400_000);
       expect(p.monthly.endsAtMs).toBeGreaterThanOrEqual(p.daily.endsAtMs);

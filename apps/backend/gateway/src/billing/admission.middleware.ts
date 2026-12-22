@@ -1,12 +1,11 @@
-import { Errors } from '@tomato/core';
+import { budgetPeriods, Errors } from '@tomato/core';
 import type { Logger } from '@tomato/observability';
 import type { NextFunction, Request, Response } from 'express';
-import { BillingSession } from './billing-session';
+import { BillingSession, type LedgerFallback } from './billing-session';
 import { budgetHeaders, rateLimitHeaders } from './budget-headers';
 import { hasLimits, headroomOf, type BudgetUsage } from './budget-limits';
 import type { AdmitResult, BudgetStore } from './budget-store';
 import type { LocalRateLimiter } from './local-rate-limiter';
-import { budgetPeriods } from './periods';
 
 /** While the store is down, warn at most this often (every request would flood the log). */
 const WARN_EVERY_MS = 10_000;
@@ -23,6 +22,8 @@ export interface AdmissionDeps {
   local: LocalRateLimiter;
   logger: Logger;
   now?: () => number;
+  /** Where a charge goes when the store is down at settle (the Postgres ledger). */
+  ledgerFallback?: LedgerFallback;
 }
 
 /**
@@ -41,7 +42,7 @@ export interface AdmissionDeps {
  *   (fail closed: one replica cannot know what the others have spent);
  * - a team without limits is served; its settle fails and is logged.
  */
-export function admission({ store, local, logger, now = Date.now }: AdmissionDeps) {
+export function admission({ store, local, logger, now = Date.now, ledgerFallback }: AdmissionDeps) {
   let lastWarnMs = -Infinity;
 
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
@@ -108,6 +109,7 @@ export function admission({ store, local, logger, now = Date.now }: AdmissionDep
       ctx.outcome,
       logger,
       now,
+      ledgerFallback,
     );
     next();
   };

@@ -1,15 +1,16 @@
 import {
+  budgetKeys,
+  type BudgetPeriods,
   encodeUsageEvent,
+  PERIOD_COUNTER_GRACE_MS,
   USAGE_EVENT_FIELD,
   USAGE_EVENT_VERSION,
   USAGE_STREAM,
   type UsageCharge,
   type UsageEvent,
 } from '@tomato/core';
-import type { Redis } from '@tomato/db';
-import { LuaScript } from '../shared/redis/lua-script';
+import { LuaScript, type Redis } from '@tomato/db';
 import type { BudgetUsage, TeamBudgets } from './budget-limits';
-import type { BudgetPeriods } from './periods';
 
 /**
  * Rate limits and budget counters in Redis (§7.1, §7.2, §13.7).
@@ -49,8 +50,6 @@ export const RATE_WINDOW_MS = 60_000;
 const SWEEP_LIMIT = 100;
 /** held / resv keys: refreshed on every write, gone after a week without traffic. */
 const TEAM_KEY_TTL_MS = 7 * 86_400_000;
-/** Period counters outlive their period by a day, for late settles and reconciliation. */
-const PERIOD_GRACE_MS = 86_400_000;
 const SETTLE_MARKER_TTL_MS = 86_400_000;
 
 const LUA_HELPERS = `
@@ -166,14 +165,6 @@ const admitScript = new LuaScript(ADMIT_LUA);
 const reserveScript = new LuaScript(RESERVE_LUA);
 const settleScript = new LuaScript(SETTLE_LUA);
 
-export const budgetKeys = (teamId: string, periods: BudgetPeriods) => ({
-  held: `budget:${teamId}:held`,
-  resv: `budget:${teamId}:resv`,
-  resvExp: `budget:${teamId}:resv:exp`,
-  daily: `budget:${teamId}:d:${periods.daily.id}`,
-  monthly: `budget:${teamId}:m:${periods.monthly.id}`,
-});
-
 export interface AdmitInput {
   keyId: string;
   rpm: number;
@@ -211,6 +202,8 @@ export interface SettleInput {
   requestId: string;
   /** Admission time: the ledger row's created_at. */
   requestAtMs: number;
+  /** Whether the request held a reservation (see the settle event). */
+  reserved: boolean;
   /** Added to the period counters (0 = a release: nothing was served). */
   microInr: bigint;
   tokens: number;
@@ -252,6 +245,7 @@ export const settleEvent = (input: SettleInput, atMs: number): UsageEvent => ({
   keyId: input.keyId,
   atMs,
   requestAtMs: input.requestAtMs,
+  reserved: input.reserved,
   microInr: input.microInr.toString(),
   tokens: input.tokens,
   ...(input.charge && { charge: input.charge }),
@@ -362,8 +356,8 @@ export class RedisBudgetStore implements BudgetStore {
         input.microInr.toString(),
         input.tokens,
         SETTLE_MARKER_TTL_MS,
-        input.periods.daily.endsAtMs + PERIOD_GRACE_MS,
-        input.periods.monthly.endsAtMs + PERIOD_GRACE_MS,
+        input.periods.daily.endsAtMs + PERIOD_COUNTER_GRACE_MS,
+        input.periods.monthly.endsAtMs + PERIOD_COUNTER_GRACE_MS,
         TEAM_KEY_TTL_MS,
         USAGE_EVENT_FIELD,
         encodeUsageEvent(settleEvent(input, this.now())),

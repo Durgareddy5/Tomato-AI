@@ -1,4 +1,4 @@
-import { generateApiKey, hashApiKey } from '@tomato/core';
+import { generateApiKey, hashApiKey, type UsageEvent } from '@tomato/core';
 import { createLogger, type Logger } from '@tomato/observability';
 import {
   InMemoryThoughtSignatureStore,
@@ -165,12 +165,22 @@ export async function startTestGateway(
   );
   // `budgetSwitch.down = true` makes the store fail like Redis does when it is down.
   const budgetSwitch = new SwitchableBudgetStore(routing.budgetStore);
+  // Stands in for the Postgres ledger when Redis is "down" at settle.
+  const ledgerDirect = {
+    events: [] as UsageEvent[],
+    /** Set to make the fallback fail too (Postgres down as well). */
+    failWith: undefined as Error | undefined,
+  };
   const app = createApp({
     logger,
     authService: new AuthService(keys, { pepper: PEPPER }),
     chatService: routing.chatService,
     budgetStore: budgetSwitch,
     ...(options.gatewayReplicas && { gatewayReplicas: options.gatewayReplicas }),
+    ledgerFallback: async (event) => {
+      if (ledgerDirect.failWith) throw ledgerDirect.failWith;
+      ledgerDirect.events.push(event);
+    },
     routingHeaders: routing.routingHeaders,
     registry,
     readinessChecks: { fake: async () => {} },
@@ -187,6 +197,7 @@ export async function startTestGateway(
     /** The store itself (bypasses budgetSwitch: tests can read counters while "down"). */
     budgetStore: routing.budgetStore,
     budgetSwitch,
+    ledgerDirect,
     health: routing.health,
     latencySamples: routing.latencySamples,
     resetResilience: routing.resetResilience,

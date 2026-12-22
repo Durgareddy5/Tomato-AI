@@ -12,9 +12,17 @@ const IST_OFFSET_MS = (5 * 60 + 30) * 60_000;
 export interface PeriodWindow {
   /** '2026-12-22' (daily) or '2026-12' (monthly), as an IST calendar date. */
   id: string;
+  /** First millisecond of this period (UTC epoch ms). */
+  startsAtMs: number;
   /** First millisecond of the next period (UTC epoch ms). */
   endsAtMs: number;
 }
+
+/**
+ * A period's Redis counters outlive it by a day, for late settles and
+ * reconciliation. The gateway's settle script and the reconciler both set it.
+ */
+export const PERIOD_COUNTER_GRACE_MS = 86_400_000;
 
 export interface BudgetPeriods {
   daily: PeriodWindow;
@@ -29,7 +37,15 @@ export function budgetPeriods(nowMs: number): BudgetPeriods {
   const d = ist.getUTCDate();
   const day = ist.toISOString().slice(0, 10);
   return {
-    daily: { id: day, endsAtMs: Date.UTC(y, m, d + 1) - IST_OFFSET_MS },
-    monthly: { id: day.slice(0, 7), endsAtMs: Date.UTC(y, m + 1, 1) - IST_OFFSET_MS },
+    daily: {
+      id: day,
+      startsAtMs: Date.UTC(y, m, d) - IST_OFFSET_MS,
+      endsAtMs: Date.UTC(y, m, d + 1) - IST_OFFSET_MS,
+    },
+    monthly: {
+      id: day.slice(0, 7),
+      startsAtMs: Date.UTC(y, m, 1) - IST_OFFSET_MS,
+      endsAtMs: Date.UTC(y, m + 1, 1) - IST_OFFSET_MS,
+    },
   };
 }

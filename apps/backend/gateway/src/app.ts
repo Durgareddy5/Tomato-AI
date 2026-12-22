@@ -3,6 +3,7 @@ import type { ProviderRegistry } from '@tomato/providers';
 import express, { type Express } from 'express';
 import helmet from 'helmet';
 import { admission } from './billing/admission.middleware';
+import type { LedgerFallback } from './billing/billing-session';
 import type { BudgetStore } from './billing/budget-store';
 import { LocalRateLimiter } from './billing/local-rate-limiter';
 import { errorHandler, notFound } from './common/middlewares/error-handler';
@@ -24,6 +25,8 @@ export interface GatewayDeps {
   budgetStore: BudgetStore;
   /** Replicas behind the load balancer: sizes the per-process RPM while Redis is down. */
   gatewayReplicas?: number;
+  /** Writes a charge straight to the Postgres ledger when Redis is down at settle. */
+  ledgerFallback?: LedgerFallback;
   routingHeaders: RoutingHeaderOptions;
   registry: ProviderRegistry;
   readinessChecks: Record<string, ReadinessCheck>;
@@ -57,6 +60,7 @@ export function createApp(deps: GatewayDeps): Express {
         store: deps.budgetStore,
         local: new LocalRateLimiter(deps.gatewayReplicas ?? 1),
         logger: deps.logger,
+        ...(deps.ledgerFallback && { ledgerFallback: deps.ledgerFallback }),
       }),
     ),
   );
