@@ -117,12 +117,23 @@ export function classifyHttpError(
   });
 }
 
-/** Retry-After is either delta-seconds or an HTTP date. */
+/**
+ * Retry-After is either delta-seconds or an HTTP date (RFC 9110).
+ * - Groq documents it on 429 as seconds, e.g. `retry-after: 2`
+ *   (console.groq.com/docs/rate-limits); decimals are accepted too.
+ * - Gemini documents no wait time at all (only "retry with exponential
+ *   backoff"), so for Gemini this usually returns undefined and the gateway's
+ *   default wait applies.
+ * Anything else (blank, negative, junk) is "no wait given", never "retry now".
+ */
 export function parseRetryAfter(value: string | null | undefined): number | undefined {
-  if (!value) return undefined;
-  const seconds = Number(value);
-  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
-  const date = Date.parse(value);
+  const text = value?.trim();
+  if (!text) return undefined;
+  if (/^\d+(\.\d+)?$/.test(text)) return Number(text) * 1000;
+  // An HTTP date always names a month; this keeps V8's lenient Date.parse
+  // from reading things like "-1" as a date.
+  if (!/\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b/.test(text)) return undefined;
+  const date = Date.parse(text);
   return Number.isNaN(date) ? undefined : Math.max(0, date - Date.now());
 }
 

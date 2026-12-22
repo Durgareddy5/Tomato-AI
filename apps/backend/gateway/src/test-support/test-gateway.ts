@@ -1,5 +1,5 @@
 import { generateApiKey, hashApiKey } from '@tomato/core';
-import { createLogger } from '@tomato/observability';
+import { createLogger, type Logger } from '@tomato/observability';
 import {
   InMemoryThoughtSignatureStore,
   ProviderRegistry,
@@ -13,7 +13,13 @@ import { createApp } from '../app';
 import type { ApiKeyRepository } from '../modules/auth/api-key.repository';
 import { AuthService } from '../modules/auth/auth.service';
 import type { ApiKeyRecord } from '../modules/auth/auth.model';
+import type { RoutingHeaderOptions } from '../modules/chat/chat.headers';
 import { ChatService } from '../modules/chat/chat.service';
+import { InMemoryHealthStore, type HealthStore } from '../resilience/breaker-store';
+import { FailoverExecutor } from '../resilience/failover';
+import { RetryBudget } from '../resilience/retry-budget';
+import { PolicyStore } from '../routing/policy-store';
+import type { RoutingPolicy } from '../routing/routing-policy.model';
 
 export const PEPPER = 'test-pepper-test-pepper-test-pepper';
 
@@ -42,8 +48,77 @@ export class InMemoryApiKeyRepository implements ApiKeyRepository {
   }
 }
 
+/** Platform default for tests: only mock models exist here. */
+export const MOCK_PLATFORM_POLICY: RoutingPolicy = {
+  id: 'test-platform',
+  teamId: null,
+  route: null,
+  strategy: 'cheapest',
+  timeoutMs: 10_000,
+  entries: [
+    { position: 0, provider: 'mock', model: 'mock-fast', role: 'primary', weight: 100 },
+    { position: 1, provider: 'mock', model: 'mock-quality', role: 'fallback', weight: 100 },
+  ],
+};
+
+/**
+ * The routing half of the gateway for tests: in-memory policies, breakers
+ * and retry budget around a real ChatService. Breakers and budget are
+ * swappable, so each test can start healthy (one test's failures must not
+ * open a breaker for the next).
+ */
+export async function createTestRouting(
+  registry: ProviderRegistry,
+  policyList: RoutingPolicy[] = [MOCK_PLATFORM_POLICY],
+  logger?: Logger,
+) {
+  const policies = new PolicyStore(async () => policyList);
+  await policies.init();
+  let breakers = new InMemoryHealthStore();
+  let budget = new RetryBudget();
+  const health: HealthStore = {
+    snapshot: (keys) => breakers.snapshot(keys),
+    record: (key, ok) => breakers.record(key, ok),
+    forceOpen: (keys) => breakers.forceOpen(keys),
+    tryAcquireProbe: (key, ttl) => breakers.tryAcquireProbe(key, ttl),
+    setCooldown: (key, ms) => breakers.setCooldown(key, ms),
+  };
+  const latencySamples: Array<{ model: string; kind: string; ms: number }> = [];
+  const executor = new FailoverExecutor({
+    health,
+    retryBudget: {
+      recordRequest: (provider) => budget.recordRequest(provider),
+      tryRetry: (provider) => budget.tryRetry(provider),
+    },
+    modelsOfProvider: (provider) => registry.catalog.list().filter((m) => m.provider === provider),
+    recordLatency: (spec, kind, ms) => latencySamples.push({ model: spec.id, kind, ms }),
+    ...(logger && { logger }),
+  });
+  const chatService = new ChatService({
+    registry,
+    policies,
+    health,
+    executor,
+    latencyP50: () => undefined,
+  });
+  // Chaos may target the mock provider here: the only provider tests have.
+  const routingHeaders: RoutingHeaderOptions = { chaosEnabled: true, chaosProviders: ['mock'] };
+  return {
+    policies,
+    chatService,
+    routingHeaders,
+    health,
+    latencySamples,
+    resetResilience() {
+      breakers = new InMemoryHealthStore();
+      budget = new RetryBudget();
+      latencySamples.length = 0;
+    },
+  };
+}
+
 /** A real gateway (Express + real HTTP) in front of the real mock LLM. */
-export async function startTestGateway() {
+export async function startTestGateway(options: { policies?: RoutingPolicy[] } = {}) {
   const mock = createMockLlmServer({ firstTokenMs: 5, tokenDelayMs: 1, tokens: 12 });
   const mockUrl = await mock.listen();
 
@@ -61,10 +136,12 @@ export async function startTestGateway() {
     mockBaseUrl: mockUrl,
     signatureStore: new InMemoryThoughtSignatureStore(),
   });
+  const routing = await createTestRouting(registry, options.policies, logger);
   const app = createApp({
     logger,
     authService: new AuthService(keys, { pepper: PEPPER }),
-    chatService: new ChatService(registry, 'mock-fast'),
+    chatService: routing.chatService,
+    routingHeaders: routing.routingHeaders,
     registry,
     readinessChecks: { fake: async () => {} },
   });
@@ -77,6 +154,9 @@ export async function startTestGateway() {
     mock,
     keys,
     logs,
+    health: routing.health,
+    latencySamples: routing.latencySamples,
+    resetResilience: routing.resetResilience,
     /** Waits for the finalizer line of a request (it runs after the response). */
     async finalLog(requestId: string) {
       for (let i = 0; i < 50; i++) {

@@ -16,7 +16,10 @@ beforeAll(async () => {
   client = new OpenAI({ apiKey: key, baseURL: `${gw.baseUrl}/v1`, maxRetries: 0 });
 });
 afterAll(async () => gw.close());
-beforeEach(() => gw.mock.configure({ scenario: 'ok', firstTokenMs: 5, tokens: 12 }));
+beforeEach(() => {
+  gw.mock.configure({ scenario: 'ok', firstTokenMs: 5, tokens: 12, modelScenarios: null });
+  gw.resetResilience();
+});
 
 const messages = [{ role: 'user' as const, content: 'hello' }];
 
@@ -126,27 +129,34 @@ describe('POST /v1/chat/completions via the OpenAI SDK', () => {
     expect(res.choices[0]?.message.content).toBeTruthy();
   });
 
-  it('provider failure before the stream starts -> normal JSON error, not a broken stream', async () => {
+  it('every model failing before the stream starts -> JSON 502 with the attempt chain', async () => {
     gw.mock.configure({ scenario: 'error_503' });
     const error = await client.chat.completions
       .create({ model: 'mock-fast', messages, stream: true })
       .catch((e: unknown) => e);
     expect(error).toBeInstanceOf(OpenAI.InternalServerError);
-    expect((error as InstanceType<typeof OpenAI.APIError>).status).toBe(502);
-    expect((error as InstanceType<typeof OpenAI.APIError>).code).toBe('provider_unavailable');
+    const apiError = error as InstanceType<typeof OpenAI.APIError>;
+    expect(apiError.status).toBe(502);
+    expect(apiError.code).toBe('all_providers_failed');
+    // Each model: one try + one retry (5xx), then the next model.
+    expect(apiError.headers?.get('x-tomato-attempts')).toBe(
+      'mock/mock-fast=server;mock/mock-fast=server;mock/mock-quality=server;mock/mock-quality=server',
+    );
   });
 
-  it('provider rate limit -> 429 with Retry-After', async () => {
-    gw.mock.configure({ scenario: 'error_429' });
-    const res = await fetch(`${gw.baseUrl}/v1/chat/completions`, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ model: 'mock-fast', messages }),
-    });
-    expect(res.status).toBe(429);
-    expect(res.headers.get('retry-after')).toBe('2');
-    expect(((await res.json()) as { error: { code: string } }).error.code).toBe(
-      'provider_rate_limited',
+  it('provider rate limit on every model -> 429 providers_rate_limited + Retry-After', async () => {
+    gw.mock.configure({ scenario: 'error_429' }); // Retry-After: 2 s, too long to wait in-request
+    const error = await client.chat.completions
+      .create({ model: 'mock-fast', messages })
+      .catch((e: unknown) => e);
+    // The SDK raises its RateLimitError: clients' usual retry handling applies.
+    expect(error).toBeInstanceOf(OpenAI.RateLimitError);
+    const apiError = error as InstanceType<typeof OpenAI.APIError>;
+    expect(apiError.status).toBe(429);
+    expect(apiError.code).toBe('providers_rate_limited');
+    expect(apiError.headers?.get('retry-after')).toBe('2');
+    expect(apiError.headers?.get('x-tomato-attempts')).toBe(
+      'mock/mock-fast=rate_limit;mock/mock-quality=rate_limit',
     );
   });
 

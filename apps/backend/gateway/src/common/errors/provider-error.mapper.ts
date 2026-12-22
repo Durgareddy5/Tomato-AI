@@ -1,5 +1,7 @@
 import { AppError } from '@tomato/core';
 import type { ProviderError } from '@tomato/providers';
+import { RATE_LIMIT_COOLDOWN } from '../../resilience/failover';
+import { providersRateLimited } from './failover-error.mapper';
 
 /**
  * Turns a provider failure into the error the client sees. Upstream bodies
@@ -25,15 +27,9 @@ export function providerErrorToAppError(error: ProviderError): AppError {
         cause,
       });
     case 'rate_limit':
-      return new AppError('The upstream provider is rate limiting. Retry shortly.', {
-        status: 429,
-        type: 'rate_limit_error',
-        code: 'provider_rate_limited',
-        headers: {
-          'Retry-After': String(Math.max(1, Math.ceil((error.retryAfterMs ?? 1000) / 1000))),
-        },
-        cause,
-      });
+      // Normally turned into ProvidersRateLimitedError by the failover loop;
+      // same code and message here so a raw 429 can never look different.
+      return providersRateLimited(error.retryAfterMs ?? RATE_LIMIT_COOLDOWN.defaultMs, cause);
     case 'timeout':
       return new AppError('The upstream provider timed out.', {
         status: 504,

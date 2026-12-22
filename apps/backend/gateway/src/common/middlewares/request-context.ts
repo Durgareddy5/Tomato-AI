@@ -2,11 +2,40 @@ import { newRequestId } from '@tomato/core';
 import type { Logger } from '@tomato/observability';
 import type { Usage } from '@tomato/providers';
 import type { NextFunction, Request, Response } from 'express';
+import type { AttemptRecord } from '../../resilience/failover';
+import type { RoutePlan } from '../../routing/router';
 
 /** What happened to a request, filled in as it moves through the pipeline. */
 export interface RequestOutcome {
+  /** What the client sent in `model` ("auto", a catalog id or an unknown name). */
+  requestedModel?: string;
+  /** Served provider and model (after any fallback). */
   provider?: string;
   model?: string;
+  /** True when the served model is not the plan's first choice. */
+  fallback?: boolean;
+  /** X-Tomato-Fallback: off was sent. */
+  pinned?: boolean;
+  policyId?: string;
+  route?: string;
+  /** Why these candidates, in this order (§6.6). */
+  routingReason?: string;
+  /**
+   * Every provider attempt and why it failed: outcome (error kind, `chaos`,
+   * `ok`, …), HTTP status, the provider's Retry-After, duration, retry flag.
+   * X-Tomato-Attempts is the one-line form of this list.
+   */
+  attempts?: AttemptRecord[];
+  /** Models not tried, with the reason (breaker_open, cooling_down, no_tools, …). */
+  skipped?: RoutePlan['skipped'];
+  /** Set when the request ended in 429 providers_rate_limited (§6.3). */
+  providersRateLimited?: {
+    retryAfterMs: number;
+    waitSource: 'provider' | 'cooldown' | 'default';
+  };
+  /** Providers failed on purpose by X-Tomato-Chaos, and the parts that were ignored. */
+  chaos?: string[];
+  chaosIgnored?: string[];
   stream?: boolean;
   usage?: Usage;
   finishReason?: string | null;

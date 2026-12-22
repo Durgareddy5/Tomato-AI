@@ -8,6 +8,7 @@ import { requireApiKey } from './modules/auth/auth.middleware';
 import type { AuthService } from './modules/auth/auth.service';
 import { ChatController } from './modules/chat/chat.controller';
 import { chatRoutes } from './modules/chat/chat.routes';
+import type { RoutingHeaderOptions } from './modules/chat/chat.headers';
 import type { ChatService } from './modules/chat/chat.service';
 import { healthRoutes, type ReadinessCheck } from './modules/health/health.routes';
 import { modelsRoutes } from './modules/models/models.routes';
@@ -17,6 +18,7 @@ export interface GatewayDeps {
   logger: Logger;
   authService: AuthService;
   chatService: ChatService;
+  routingHeaders: RoutingHeaderOptions;
   registry: ProviderRegistry;
   readinessChecks: Record<string, ReadinessCheck>;
   isShuttingDown?: () => boolean;
@@ -41,7 +43,7 @@ export function createApp(deps: GatewayDeps): Express {
   const auth = requireApiKey(deps.authService);
   const v1 = express.Router();
   v1.use(express.json({ limit: '1mb' }));
-  v1.use(chatRoutes(new ChatController(deps.chatService, deps.logger), auth));
+  v1.use(chatRoutes(new ChatController(deps.chatService, deps.logger, deps.routingHeaders), auth));
   v1.use(modelsRoutes(deps.registry, auth));
   app.use('/v1', v1);
 

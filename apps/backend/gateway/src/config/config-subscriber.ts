@@ -2,6 +2,7 @@ import { CONFIG_CHANNEL, parseConfigEvent, type ConfigEvent } from '@tomato/core
 import { createRedis } from '@tomato/db';
 import type { Logger } from '@tomato/observability';
 import type { AuthService } from '../modules/auth/auth.service';
+import type { PolicyStore } from '../routing/policy-store';
 
 /**
  * Listens on `config:changed` and applies changes to in-memory config (§5.2).
@@ -14,6 +15,7 @@ import type { AuthService } from '../modules/auth/auth.service';
  *   disconnected are lost. So after every *re*connect the auth cache is
  *   cleared and rebuilt from Postgres on demand. Combined with the 60 s TTL,
  *   a revoked key can never stay usable because a message was missed.
+ *   Routing policies are reloaded for the same reason.
  */
 export class ConfigSubscriber {
   private readonly redis;
@@ -22,13 +24,15 @@ export class ConfigSubscriber {
   constructor(
     redisUrl: string,
     private readonly auth: AuthService,
+    private readonly policies: PolicyStore,
     private readonly logger: Logger,
   ) {
     this.redis = createRedis({ url: redisUrl, name: 'gateway-config-subscriber', logger });
     this.redis.on('ready', () => {
       if (this.connectedBefore) {
         this.auth.clear();
-        this.logger.warn('config subscriber reconnected; auth cache cleared to resync');
+        this.reloadPolicies();
+        this.logger.warn('config subscriber reconnected; auth cache cleared, policies reloading');
       }
       this.connectedBefore = true;
     });
@@ -56,9 +60,19 @@ export class ConfigSubscriber {
         this.auth.evictTeam(event.teamId);
         break;
       case 'policy.updated':
-        break; // routing policies are cached from Phase 3
+        this.reloadPolicies(); // policies are few: reload all rather than patch one
+        break;
     }
     this.logger.info({ event: event.type }, 'config change applied');
+  }
+
+  /** A failed reload keeps the previous policies in use (PolicyStore swaps atomically). */
+  private reloadPolicies(): void {
+    this.policies
+      .reload()
+      .catch((error: unknown) =>
+        this.logger.error({ err: error }, 'routing policy reload failed; keeping previous'),
+      );
   }
 
   async close(): Promise<void> {

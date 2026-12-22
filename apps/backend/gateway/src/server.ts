@@ -16,18 +16,22 @@ const app = createApp({
   logger,
   authService: container.authService,
   chatService: container.chatService,
+  routingHeaders: container.routingHeaders,
   registry: container.registry,
   readinessChecks: container.readinessChecks,
   isShuttingDown: () => shuttingDown,
   trustProxyHops: env.TRUST_PROXY_HOPS,
 });
 
-// Subscribe before serving traffic, so no revocation can be missed in between.
-await container.configSubscriber.start();
+await container.start();
 
 const server = app.listen(env.PORT, env.HOST, () => {
   logger.info(
-    { port: env.PORT, providers: container.registry.names(), defaultModel: env.DEFAULT_MODEL },
+    {
+      port: env.PORT,
+      providers: container.registry.names(),
+      chaosHeader: env.ENABLE_CHAOS_HEADER,
+    },
     'gateway listening',
   );
 });

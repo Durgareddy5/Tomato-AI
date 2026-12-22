@@ -3,7 +3,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { GeminiAdapter, GroqAdapter, MockAdapter } from '../adapters/adapters';
-import type { ModelSpec } from '../catalog';
+import { MODEL_CATALOG, type ModelSpec } from '../catalog';
 import { ProviderError } from '../errors';
 import { createMockLlmServer, type MockLlmServer } from '../mock-server/mock-llm-server';
 import {
@@ -18,14 +18,9 @@ import {
   type CallContext,
 } from './openai-compatible';
 
+const MOCK_FAST = MODEL_CATALOG.find((m) => m.id === 'mock-fast')!;
 const spec = (over: Partial<ModelSpec> = {}): ModelSpec => ({
-  id: 'mock-fast',
-  provider: 'mock',
-  upstreamModel: 'mock-fast',
-  tier: 'fast',
-  contextWindow: 1000,
-  maxOutputTokens: 100,
-  capabilities: { tools: true, jsonMode: true, jsonSchema: true, reasoning: false },
+  ...MOCK_FAST,
   timeouts: { firstTokenMs: 2_000, totalMs: 5_000 },
   ...over,
 });

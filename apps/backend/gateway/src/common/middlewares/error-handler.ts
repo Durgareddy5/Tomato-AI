@@ -2,11 +2,13 @@ import { AppError, Errors, bodyParserErrorToAppError, toAppError } from '@tomato
 import type { Logger } from '@tomato/observability';
 import { ProviderError, UpstreamAbortedError } from '@tomato/providers';
 import type { NextFunction, Request, Response } from 'express';
+import { formatAttempts } from '../../resilience/failover';
+import { failoverErrorToAppError } from '../errors/failover-error.mapper';
 import { providerErrorToAppError } from '../errors/provider-error.mapper';
 
 export function toClientError(error: unknown): AppError {
   if (error instanceof ProviderError) return providerErrorToAppError(error);
-  return bodyParserErrorToAppError(error) ?? toAppError(error);
+  return failoverErrorToAppError(error) ?? bodyParserErrorToAppError(error) ?? toAppError(error);
 }
 
 /**
@@ -49,6 +51,10 @@ export function errorHandler(logger: Logger) {
       // A stream already started: the SSE writer reports errors in-band.
       if (!res.writableEnded) res.end();
       return;
+    }
+    // The attempt chain explains any routed failure (502, 400 from a provider, …).
+    if (ctx?.outcome.attempts?.length) {
+      res.set('X-Tomato-Attempts', formatAttempts(ctx.outcome.attempts));
     }
     res.status(appError.status).set(appError.headers).json(appError.toBody());
   };

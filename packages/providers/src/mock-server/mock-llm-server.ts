@@ -18,7 +18,8 @@ export type MockScenario =
   | 'ok'
   | 'error_500'
   | 'error_503'
-  | 'error_429'
+  | 'error_429' // with Retry-After: 2
+  | 'error_429_no_retry_after'
   | 'error_400'
   | 'hang' // never sends headers
   | 'stall_mid_stream' // sends a few chunks, then goes silent
@@ -33,6 +34,12 @@ export interface MockLlmOptions {
   /** Number of completion tokens (words) per answer. */
   tokens: number;
   scenario: MockScenario;
+  /**
+   * Per-model overrides of `scenario`, e.g. `{ 'mock-fast': 'error_429',
+   * 'mock-quality': 'error_503' }`. Models not listed use `scenario`. Lets
+   * tests fail models differently and watch the gateway's failover.
+   */
+  modelScenarios: Record<string, MockScenario> | null;
 }
 
 export const DEFAULT_MOCK_OPTIONS: MockLlmOptions = {
@@ -40,6 +47,7 @@ export const DEFAULT_MOCK_OPTIONS: MockLlmOptions = {
   tokenDelayMs: 20,
   tokens: 30,
   scenario: 'ok',
+  modelScenarios: null,
 };
 
 interface MockRequest {
@@ -104,7 +112,8 @@ export function createMockLlmServer(initial: Partial<MockLlmOptions> = {}): Mock
     const model = body.model ?? 'mock-fast';
     stats.requests++;
     stats.byModel[model] = (stats.byModel[model] ?? 0) + 1;
-    const o = options;
+    const scenario = options.modelScenarios?.[model] ?? options.scenario;
+    const o = { ...options, scenario };
 
     switch (o.scenario) {
       case 'error_500':
@@ -115,6 +124,8 @@ export function createMockLlmServer(initial: Partial<MockLlmOptions> = {}): Mock
         return sendJson(res, 503, { error: { message: 'mock overloaded', type: 'server_error' } });
       case 'error_429':
         res.setHeader('retry-after', '2');
+        return sendJson(res, 429, { error: { message: 'mock rate limit', type: 'rate_limit' } });
+      case 'error_429_no_retry_after':
         return sendJson(res, 429, { error: { message: 'mock rate limit', type: 'rate_limit' } });
       case 'error_400':
         return sendJson(res, 400, {

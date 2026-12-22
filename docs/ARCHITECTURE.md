@@ -177,8 +177,8 @@ A module gets a `dto` file only when it returns API output (e.g. gateway `auth` 
 | 5b | prompt render | If the request names a prompt (`name@label` + variables), resolve it from in-memory config, validate the variables, render, apply the version's `config` (§11.1) | 400 `invalid_prompt_variables` / 404 `prompt_not_found` |
 | 6 | guardrails IN | **PII tokenization** (§8), blocked-topic check | 400 `content_policy_violation` |
 | 7 | semantic cache | Only on routes with `cache_scope` ≠ `none` and no personalization signals: exact hash (Redis), then embedding search (pgvector), with guards (§9) | n/a (hit → stage 10) |
-| 8 | router | Resolves `auto` or an unknown model by policy; ranks providers; drops chaos-failed and breaker-OPEN providers | n/a |
-| 9 | provider call | Adapter call with retries and fallback (§6) | 502 `all_providers_failed` |
+| 8 | router | Pure function (§6.1–6.2): an explicit catalog model goes first, `auto` or an unknown model resolves by policy; drops ineligible, breaker-OPEN and 429-cooling-down models; ranks by strategy | 400 `no_capable_model` when no model supports the request |
+| 9 | provider call | Failover loop over the candidates (§6.3–6.5). Chaos (§6.7) is injected here, per attempt, before any network call | 502 `all_providers_failed`; 429 `providers_rate_limited` + `Retry-After` when every candidate is rate limited by its provider (§6.3) |
 | 10 | guardrails OUT | JSON-schema validation + 1 repair retry (non-stream); **PII restore** for the calling team (§8) | n/a |
 | 11 | respond | JSON, or OpenAI-format SSE ending in `data: [DONE]` | n/a |
 | — | **The hot path ends here** | | |
@@ -234,7 +234,7 @@ The gateway sits between the application and the provider, so it must pass token
 | Hashed key lookup | Key hash = **HMAC-SHA-256(key, server pepper)**. A fast hash is safe because keys are long and random (high entropy); bcrypt is designed for human passwords and takes ~100 ms on purpose. The pepper means a leaked database alone can't be used to test candidate keys |
 | Revocation | Revoking a key (or suspending a team) → commit → `PUBLISH config:changed` → every gateway evicts it **immediately** (measured: same millisecond; integration test asserts < 1 s). Messages carry the key **hash**, never the key. Pub/sub drops messages sent while a subscriber is disconnected, so on every **re**connect the gateway clears its whole auth cache; plus a 60 s TTL as the last safety net |
 | Negative key cache | Unknown key hashes are cached for 60 s (`negkey:*`), so spamming invalid keys can't overload Postgres |
-| One Redis round trip | One Lua script does the rate limit and the budget reservation; breaker states are read in the same pipeline |
+| One Redis round trip | One Lua script does the rate limit and the budget reservation; one more reads breaker and cooldown state for every model at once |
 | PII vault in Redis | Encrypted values with a TTL in Redis; the audit goes to Postgres asynchronously (§8.2) |
 | Warm connection pools | undici keep-alive pools to Gemini and Groq, opened at startup, so no TLS handshake per request |
 | Async logging | pino with an async transport, so logging never blocks the event loop |
@@ -258,10 +258,15 @@ Per-stage `timings` on every trace (§10.1) show where any overhead comes from.
 The gateway never picks a provider blindly. It applies the **team's routing policy**.
 
 - **Policy lookup:** (team, `X-Tomato-Route`) → team default → platform default. `"model": "auto"` or an unknown model always resolves through the policy.
-- **Strategies:**
-  - `cheapest`: the **estimated ₹ for this request** (input tokens × input price + expected output tokens × output price), not a flat price per 1K tokens.
-  - `fastest`: rolling p50 latency per model, from Redis.
-  - `quality`: a static quality score from the catalog.
+- **Strategies** (primaries are ranked; fallbacks keep their policy order after them; ties keep policy order):
+  - `cheapest`: the **estimated cost of this request**: estimated input tokens × input price + expected output tokens × output price, using the catalog price in force today (`priceAt`, so dated price changes such as Gemini 3.6 Flash on 2027-01-01 apply automatically). Prices are the providers' published USD prices per 1M tokens, checked 2026-12-22 and pinned by tests; budgets convert to ₹ (§7).
+    - Input estimate: characters / 4, plus 4 tokens per message (including tool calls and tool definitions). Expected output: `max_tokens` if set, else 500. Deliberately simple: it only has to rank models, and it runs in microseconds on the hot path.
+  - `fastest`: rolling p50 per model from the last 200 samples in Redis (time to first token for streams, total time otherwise), refreshed into memory every 5 s. Models without samples go after measured ones. Failed and chaos attempts are never sampled.
+  - `quality`: a score from the catalog tier (quality 3, balanced 2, fast 1).
+- **The policy is not an allow-list.** It decides how `auto` is routed and which models serve as fallbacks. An explicitly requested catalog model is always tried first, even when the policy doesn't list it; the policy's models then follow as its fallbacks. Restricting teams to certain models (`allowed_models`) is future work (README).
+- **Cross-provider guarantee:** if every candidate belongs to one provider, the best eligible model of another configured real provider is appended, so a request survives an outage (or `X-Tomato-Chaos`) of a whole provider. The mock provider is never mixed with real ones.
+- **`X-Tomato-Fallback: off`** (used by eval runs, §11.2): only the first choice is tried, with at most one retry on the same model. No cross-provider model is added.
+- The router is a pure function (no I/O, clock or randomness passed in), so every rule is unit-tested directly. Health for all models is read in **one** Redis call per request.
 
 ### 6.2 Eligibility: a fallback must be able to serve this request
 A candidate model is eligible only if **all** of these hold:
@@ -270,25 +275,42 @@ A candidate model is eligible only if **all** of these hold:
 |---|---|
 | Capabilities | Supports what the request uses: tools, streaming, JSON-schema mode (catalog flags) |
 | Context window | Estimated input + `max_tokens` ≤ the model's context limit (catalog) |
-| Policy | The provider and model are in the team's allowed list |
-| Budget | The candidate's estimated cost fits the team's remaining budget |
-| Health | Not failed by chaos; breaker not OPEN. **HALF-OPEN** providers are used only as a last resort |
+| Output limit | `max_tokens` ≤ the model's maximum output tokens |
+| JSON mode | `response_format: json_object` / `json_schema` only to models that support it |
+| Budget | The candidate's estimated cost fits the team's remaining budget (Phase 4) |
+| Health | Breaker not OPEN, and not cooling down after a 429. **HALF-OPEN** models go last, and only the request that wins the probe lock uses one |
+
+Each skipped model and its reason is recorded in `routing_reason` (for example `skipped=gemini-3.6-flash(breaker_open)`).
 
 ### 6.3 Error classification: retry and fall back only where appropriate
 
 | Error | Retry same provider | Fall back | Reason |
 |---|---|---|---|
-| 5xx, timeout, network error | Once, with backoff (100–300 ms + jitter), within the retry budget | Yes | Temporary provider problem |
-| 429 | No, unless `Retry-After` ≤ 1 s | Yes, immediately | Provider saturated |
+| 5xx, timeout, network error | Once, with backoff (100–300 ms + jitter), within the retry budget and the deadline. Counts toward the breaker | Yes | Temporary provider problem |
+| 429 | No, unless `Retry-After` ≤ 1 s. Sets a **per-model cooldown** (`Retry-After`, or `PROVIDER_RETRY_AFTER_DEFAULT_SECONDS` = 5 s when the provider gives none; clamped to 1–60 s), shared through Redis, so other requests skip the model meanwhile. Does **not** count toward the breaker | Yes, immediately | Quota, not ill health |
 | 400 invalid request | No | **No** | Would fail everywhere and waste money; return 400 |
-| 400 context length exceeded | No | Only to a model with a **larger context window** | Capability issue |
-| 401/403 (our provider key) | No | Yes, and raise an alert | Our configuration is broken for that provider |
+| 400 context length exceeded | No | Only to a model with a **larger context window**; if none, return the 400 | Capability issue |
+| 404 model unavailable, malformed model output (e.g. Groq `tool_use_failed`) | No | Yes | That model's problem, not the request's |
+| 401/403 (our provider key) | No | Yes; **force-opens the breaker of every model of that provider** and logs an alert | Our configuration is broken for that provider |
 | Content filter / safety block | No | **No** | Return a policy error; never shop around for a provider that will allow it |
 
+**When no candidate served the request: 429 or 502.**
+
+| Situation | Response |
+|---|---|
+| **Every** candidate failed because its provider is rate limiting: each one tried answered 429, and each one skipped for health was skipped for a 429 cooldown | **429**, `code: providers_rate_limited`, `Retry-After` |
+| Anything else in the mix: a 5xx, timeout or network error (even on a retry of a 429'd model), chaos (a synthetic 503), an OPEN breaker (5xx history), a busy HALF-OPEN probe, the deadline, or a candidate never tried | **502**, `code: all_providers_failed` |
+
+- `Retry-After` = the **shortest wait across the candidates**, in whole seconds rounded up, at least 1. A model's wait is the `Retry-After` of its latest 429, or the time left in its cooldown if it was skipped. If no wait is known at all, `PROVIDER_RETRY_AFTER_DEFAULT_SECONDS` (default 5) is used. It is also the cooldown for a 429 without `Retry-After`, so a client that waits as told doesn't find the model still cooling down.
+- The message says this is **provider capacity, not the team's own limit**. The team's own limits keep their own codes: `rate_limit_exceeded` (§7.1) and `budget_exceeded` (§7.2). A client can tell "retry soon" apart from "you used your quota". The OpenAI SDK raises `RateLimitError` and applies its usual retry with `Retry-After`.
+- **Pinned requests** (`X-Tomato-Fallback: off`) follow the same rule with one candidate: the pinned model 429s → 429; while it cools down, later pinned requests get 429 without calling it.
+- Only capability skips (`no_tools`, `context_window`, …) and configuration skips (`not_in_catalog`, `provider_mismatch`) are ignored: those models could never have served the request.
+- The trace records each provider's failure reason: every attempt with its outcome, HTTP status and `Retry-After`; every skipped model with its reason; and, for a 429, the `Retry-After` chosen and where it came from (`provider`, `cooldown` or `default`).
+
 ### 6.4 Avoiding retry storms
-- **Retry budget per provider:** retries may be at most 20% of requests in a rolling window. Past that, the gateway falls back without retrying.
-- `Retry-After` is respected.
-- A **total request deadline** caps the combined time of all attempts.
+- **Retry budget per provider:** retries may be at most **5 + 20% of requests** in a rolling 60 s window, per gateway process. Past that, the gateway falls back without retrying. The floor of 5 keeps retries possible at low traffic, where a pure 20% would allow none.
+- `Retry-After` is respected (the 429 cooldown above).
+- A **total request deadline** (the policy's `timeout_ms`, default 60 s) caps the combined time of all attempts and backoffs, until success; for a stream, until the first chunk. A stream that has started is not cut off by it.
 
 ### 6.5 Automatic failover flow
 ```
@@ -296,17 +318,25 @@ candidates = models matching (requested model | policy)
   → filter ELIGIBLE (6.2)
   → rank by STRATEGY (6.1)
   → for each candidate, within the total deadline:
-       success              → return (record routing_reason + attempts)
+       provider in X-Tomato-Chaos → synthetic 503, next candidate (no call, no retry)
+       HALF-OPEN and probe lock taken by another request → next candidate
+       success              → return (record ok, latency sample, routing_reason + attempts)
        non-retryable 4xx    → return the error, no fallback
        context-length error → next candidate with a larger context
-       429                  → next candidate
-       5xx / timeout        → retry once if under the retry budget, else next candidate
-  → none left → 502 all_providers_failed (with the attempt chain)
+       429                  → cooldown; retry once only if Retry-After ≤ 1 s, else next candidate
+       5xx / timeout        → breaker failure; retry once if under the retry budget, else next
+       401/403              → force-open the provider's models, alert, next candidate
+  → none left → every candidate rate limited? 429 providers_rate_limited + Retry-After
+                otherwise                   → 502 all_providers_failed (both with the attempt chain)
+  → no candidate at all because no model supports the request → 400 no_capable_model
 ```
+Implemented in `apps/backend/gateway/src/resilience/failover.ts`. Breaker and cooldown writes are fire-and-forget: they never add latency to the request.
 The customer never notices a fallback: they get a normal OpenAI-format response.
 
 ### 6.6 Transparency for the team
-- Response headers: `X-Tomato-Provider`, `X-Tomato-Model`, `X-Tomato-Fallback`, `X-Tomato-Attempts`, `X-Tomato-Request-Id`.
+- Response headers: `X-Tomato-Provider`, `X-Tomato-Model`, `X-Tomato-Fallback` (`true` when the served model is not the first choice), `X-Tomato-Attempts`, `X-Tomato-Request-Id`.
+- `X-Tomato-Attempts` lists every attempt as `provider/model=outcome`, separated by `;`, for example `groq/openai/gpt-oss-20b=chaos;gemini/gemini-3.1-flash-lite=ok`. A same-model retry appears twice. Outcomes: `ok`, `chaos`, `probe_busy`, `deadline`, or the error kind (`server`, `timeout`, `network`, `rate_limit`, `auth`, …). Error responses carry it too.
+- Each failed attempt is also logged with the provider's status and (truncated) error body, because a successful fallback hides it from the client.
 - The response's `model` field names the model that **actually** answered.
 - Each trace records `routing_reason` (for example `strategy=fastest; groq skipped (chaos); gemini-flash chosen (p50 420ms)`) and the attempt chain: provider, model, error class, latency, and whether a retry was used.
 
@@ -319,7 +349,7 @@ The customer never notices a fallback: they get a normal OpenAI-format response.
 | Accepted names | Exactly those returned by `GET /api/eval/providers` (`gemini`, `groq`), matched case-insensitively with surrounding spaces ignored |
 | Unknown names (for example `openai`) | Ignored without failing the request; recorded in the trace as `chaos_ignored` |
 | Several providers | A comma-separated list. If every eligible provider is failed → `502 all_providers_failed` with the attempt chain (never a hang) |
-| Where it's injected | **At the adapter boundary:** the adapter returns a synthetic `503` *before* any network call (no quota used). The failure goes through the **same** classification and failover loop as a real outage; nothing is short-circuited |
+| Where it's injected | **At each attempt in the failover loop**, before the adapter is called: a synthetic `503` (`ProviderError`, kind `server`, marked `injected`) with no network call and no quota used. The request then moves through the **same** failover loop as in a real outage |
 | Retry | The chaos-failed provider is **not retried** (it would fail again); the gateway moves straight to the next eligible candidate |
 | Explicit model served only by the failed provider | Resolves to the policy's cross-provider fallbacks (an equivalent model elsewhere). The response's `model` field and `X-Tomato-Model` show the model that actually answered |
 | Isolation | Chaos failures are excluded from the **circuit breaker**, the **retry budget** and the **latency statistics** used by `fastest`, so a test request can never change routing for others |
@@ -333,13 +363,20 @@ The customer never notices a fallback: they get a normal OpenAI-format response.
 - **Tool conversations across providers:** adapters normalize tool calls and tool results to the OpenAI format in both directions, so a conversation started on one provider can continue on the other. This is covered by an explicit test.
 
 ### 6.8 Circuit breaker
-One breaker per provider. Its state lives in Redis, so all gateway replicas share it.
-- CLOSED → OPEN when there are ≥ 5 failures in 30 s, or an error rate ≥ 50% with at least 10 requests. Only provider-side failures count (5xx, timeout, network, 429); client 4xx errors and chaos failures don't.
+One breaker **per model** (`provider/model`): free-tier limits and outages are per model (§6.9), so one overloaded Gemini model must not take the others down. The state lives in Redis, updated atomically by Lua scripts, so all gateway replicas share it.
+- CLOSED → OPEN when **5 consecutive failures**, or **≥ 50% failed with at least 10 requests in the last 30 s**. Only `5xx`, timeout and network errors count, including a stream that fails after it started. 429 sets a cooldown instead (§6.3); client 4xx errors and chaos failures never count.
+- 401/403 from a provider force-opens every model of that provider.
 - OPEN → HALF-OPEN after a 30 s cooldown.
-- In HALF-OPEN, one probe request (lock taken with `SET NX`). Success → CLOSED. Failure → OPEN, with the cooldown doubled (up to 5 minutes).
+- In HALF-OPEN, one probe request (lock taken with `SET NX`, `cb:{provider}:{model}:probe`). Success → CLOSED. Failure → OPEN, with the cooldown doubled (up to 5 minutes). A probe is never retried.
+- **If Redis is down**, each gateway falls back to its own in-memory breakers with the same rules (`ResilientHealthStore`). One shared test suite runs against both implementations, which proves the Lua matches the TypeScript.
 
 ### 6.9 Free-tier resilience
 A second model is configured per provider as an extra fallback target, because free-tier limits apply per model. Measured on our keys (2026-12-22): Groq `openai/gpt-oss-20b` allows **10 requests per minute**; Gemini `gemini-3.5-flash` and `gemini-flash-latest` return intermittent real `503 "high demand"`. So failover is exercised by real traffic, not only by the chaos header.
+
+**How long a 429 says to wait** (official docs, checked 2026-12-22):
+- **Groq** sends `retry-after` on 429 only, "In seconds" (example `2`), plus `x-ratelimit-*` headers on every response ([console.groq.com/docs/rate-limits](https://console.groq.com/docs/rate-limits)). We use `retry-after` (decimals accepted).
+- **Gemini** documents no `Retry-After` header and no retry delay in the error body; it only advises exponential backoff ([aistudio.google.com/docs/troubleshooting](https://aistudio.google.com/docs/troubleshooting), [/docs/api-errors](https://aistudio.google.com/docs/api-errors)). So a Gemini 429 normally takes the default wait (`PROVIDER_RETRY_AFTER_DEFAULT_SECONDS` = 5 s) for its cooldown and for the client's `Retry-After`.
+- A blank, negative or malformed `Retry-After` counts as "no wait given" (default applies), never as "retry now".
 
 ### 6.10 No duplicate tool executions or side effects
 **Basic fact: the gateway never executes tools**, so a gateway retry can never run a tool. Duplicates are still possible at the edges, so each one is closed off:
@@ -542,6 +579,7 @@ Every request gets **exactly one** trace on **every exit path**; otherwise the e
 | Validation error (400) | `status: client_error` |
 | Auth failure (401) | `key_prefix` only (never the full key), `status: auth_error` |
 | Rate limit / budget (429) | `status: rate_limited` / `budget_exceeded` |
+| Providers at capacity (429, §6.3) | `status: providers_rate_limited`; every attempt with HTTP status and `Retry-After`; the `Retry-After` sent and its source |
 | Guardrail block (400) | `status: policy_blocked`, `blocked_topic` |
 | Cache hit | `cache_decision: hit`, ₹0, no provider attempts |
 | Provider failures (with or without fallback) | Every attempt in `trace_attempts`; `status: success` or `provider_failed` |
@@ -553,13 +591,13 @@ A test checks that each of these paths produces exactly one trace.
 | Group | Fields |
 |---|---|
 | Identity | `trace_id`, `span_id`, `parent_span_id` (W3C / OpenTelemetry model), `request_id`, `session_id`, `team`, `key_id`, `route` |
-| Routing | `model_requested`, `provider`, `model`, `routing_reason`, `fallback_used`, `attempts[]` (provider, model, error class, ms, retry used), `chaos`, `breaker_states` |
+| Routing | `model_requested`, `provider`, `model`, `routing_reason`, `fallback_used`, `attempts[]` (provider, model, outcome / error class, HTTP status, provider `Retry-After`, ms, retry used), `skipped[]` (model, provider, reason), `chaos`, `breaker_states` |
 | Usage | `input_tokens`, `output_tokens`, `cost_inr`, `usage_estimated` |
 | Latency | `latency_ms`, `ttft_ms`, `provider_latency_ms`, `overhead_ms`, **`timings`** (per stage, below) |
 | Cache | `cache_decision` (`hit` · `miss` · `bypass:<reason>`), `cache_write`, `similarity` |
 | Guardrails | `pii_types` (types only, never values), `blocked_topic`, `schema_valid`, `repair_used` |
 | Prompt | `prompt_name`, `prompt_label`, `prompt_version` |
-| Outcome | `status` (success · client_error · rate_limited · budget_exceeded · policy_blocked · provider_failed · client_aborted), `http_status`, `error_class`, `stream` |
+| Outcome | `status` (success · client_error · rate_limited · budget_exceeded · providers_rate_limited · policy_blocked · provider_failed · client_aborted), `http_status`, `error_class`, `stream` |
 | Content | Tokenized and truncated (≈500 characters) prompt and response previews, subject to sampling (10.5) |
 
 **Per-stage timing breakdown (`timings`)**, which answers "was the provider slow? did we retry? did the cache step take long?":
@@ -613,7 +651,7 @@ session abc · "refund order 12345" · 8.1 s
 | How many requests failed? | Error rate split **4xx · 429 · 5xx final failures** | team, provider, error class |
 | How often does fallback happen? | Fallback rate; **errors fixed by fallback vs final failures** | provider |
 | How many were served from cache? | Hit rate (hits ÷ cacheable) + skip and rejection reasons | team, route |
-| Live state | Circuit-breaker state per provider, in-flight streams, tokens, prompt-promotion markers | n/a |
+| Live state | Circuit-breaker state per model, in-flight streams, tokens, prompt-promotion markers | n/a |
 
 - Time windows: 15 min · 1 h · 24 h · 7 d. Every chart drills down to the matching traces, and every trace to its session waterfall.
 - **Pipeline health is shown too:** queue lag (`XINFO GROUPS` / `XPENDING`), traces/s, `traces_dropped`, and a "data delayed by N s" banner when the worker falls behind.
@@ -657,7 +695,7 @@ The gateway exposes Prometheus-format **`/metrics`** (`prom-client`): requests, 
 
 | Rule | Why |
 |---|---|
-| **No fallback:** each configuration is pinned to its exact provider and model; a provider failure counts as an error for that case | Otherwise "v1 + Groq" could be answered by Gemini |
+| **No fallback:** each call sends `X-Tomato-Fallback: off`, so it is served by the exact model or fails (one same-model retry on a 5xx is allowed); a provider failure counts as an error for that case | Otherwise "v1 + Groq" could be answered by Gemini |
 | **No cache** (`Cache-Control: no-cache`) | Cache hits would distort latency and cost |
 | Temperature 0, fixed dataset version | Repeatable results |
 | Separate eval team and budget; route `eval` | No impact on product budgets; can be filtered out of production dashboards |
@@ -879,9 +917,11 @@ customers ──< orders ──< refunds (unique order_id)
 | `rl:{key_id}` | Sorted set | Sliding-window RPM | 60 s |
 | `budget:{team}:{period}` | Hash (`spent`, `reserved`) | Atomic reserve and settle | End of period |
 | `settle:{request_id}` | String | Idempotent-settle marker | 24 h |
-| `cb:{provider}` | Hash (state, failures, opened_at, cooldown) | Circuit breaker | n/a |
-| `retrybudget:{provider}` | Counter | Retry-storm protection | Rolling |
-| `lat:{provider}:{model}` | Rolling window | p50 for the `fastest` strategy | Rolling |
+| `cb:{provider}:{model}` | Hash (state, opened_at, cooldown_ms, streak, seq) | Circuit breaker, per model | 24 h, refreshed on write |
+| `cb:{provider}:{model}:all`, `…:fail` | Sorted sets | Requests and failures in the 30 s window | Window |
+| `cb:{provider}:{model}:probe` | String (`SET NX PX`) | The single HALF-OPEN probe | Attempt timeout |
+| `cool:{provider}:{model}` | String | 429 cooldown (`Retry-After`, else the configured default); its PTTL gives the time left, used for the client's `Retry-After` | 1–60 s |
+| `lat:{provider}:{model}:{ttft\|total}` | List (latest 200) | p50 for the `fastest` strategy | 1 h |
 | `cache:x:{hash}` | String | Exact-match cache | Route TTL |
 | `pii:{team}:{scope}:{token}` | String (AES-GCM ciphertext) | PII vault | 24 h |
 | `idem:{team}:{key}` | String (response or in-flight marker) | `Idempotency-Key` | 24 h |
@@ -889,7 +929,7 @@ customers ──< orders ──< refunds (unique order_id)
 | `traces` | Stream, consumer group `trace-workers` | Trace queue (may be sampled or dropped under pressure) | MAXLEN ~1e6 |
 | `usage` | Stream, consumer group `ledger-writers` | Reserve and settle events → `usage_reservations` / `usage_ledger`. **Never sampled, never dropped**: trimmed only after entries are acknowledged | Trim after ack |
 | `config:snapshot` | String (versioned JSON) | Full configuration snapshot written by the control plane; gateway replicas start from it even if Postgres is down | n/a |
-| `lock:{name}` | String (`SET NX PX`) | Short distributed locks (half-open probe, partition maintenance, reconciliation) | Seconds |
+| `lock:{name}` | String (`SET NX PX`) | Short distributed locks (partition maintenance, reconciliation) | Seconds |
 | `config:changed` | Pub/sub channel | Configuration and prompt reload | n/a |
 
 ### 13.8 Data-type conventions
@@ -965,7 +1005,7 @@ The client-facing API keeps OpenAI response semantics, because the evaluators' t
 | Tool calls | `message.content: null` when the response is only tool calls; `tool_calls[{id, type: "function", function: {name, arguments: "<JSON string>"}}]` (the provider's tool-call id is kept, so tool results map back without a translation table); `finish_reason: "tool_calls"` |
 | `finish_reason` mapping | Provider values mapped to `stop` · `length` · `tool_calls` · `content_filter` (e.g. max tokens → `length`, safety → `content_filter`) |
 | Streaming | §5.1: chunk shape, `delta.role` first, tool-call deltas, a usage chunk only when requested, `data: [DONE]` |
-| Errors | `{"error": {"message", "type", "param", "code"}}` with the matching HTTP status: 400 `invalid_request_error`, 401 `authentication_error`, 403 `permission_error`, 404 `not_found_error`, 429 (`code`: `rate_limit_exceeded` / `budget_exceeded`) + `Retry-After`, 500 `api_error`, 502/503 provider errors |
+| Errors | `{"error": {"message", "type", "param", "code"}}` with the matching HTTP status: 400 `invalid_request_error`, 401 `authentication_error`, 403 `permission_error`, 404 `not_found_error`, 429 (`code`: `rate_limit_exceeded` / `budget_exceeded` for the team's own limits, `providers_rate_limited` for provider capacity) + `Retry-After`, 500 `api_error`, 502/503 provider errors |
 | Request fields | Supported: `model`, `messages` (system / user / assistant / tool), `tools`, `tool_choice`, `stream`, `stream_options`, `temperature`, `top_p`, `max_tokens` / `max_completion_tokens`, `stop`, `response_format`, `reasoning_effort`, `user` (accepted, never forwarded upstream), `seed`, `presence_penalty`, `frequency_penalty`, `parallel_tool_calls`; text content parts; `developer` role (sent as `system`). **Fields that would change the answer and can't be honoured return a clear 400** with `param` set: `n` > 1, `logprobs`, `top_logprobs`, `logit_bias`, `audio`, non-text `modalities`, `prediction`, image/audio content parts, legacy `functions`/`function_call`. **Bookkeeping fields are accepted and ignored**: `store`, `metadata`, `service_tier`, `n: 1`. Unknown fields are ignored, so newer SDKs keep working |
 | Tomato extensions | Behaviour controls go in `X-Tomato-*` request headers, plus one optional `prompt` request field (§11.1). **No extra fields in response bodies**; metadata travels in `X-Tomato-*` response headers |
 | Cache hits | The same response shape, with a fresh `id` and `created`; only `X-Tomato-Cache: hit` reveals it |
@@ -1134,6 +1174,9 @@ Each row is a decision explained in more detail elsewhere; this table collects t
 | **Reversible PII tokenization**, fails closed (§8) | Mask only | Teams get the answer with real values restored; providers never see them | A vault (encryption, TTL, scoping) to run; if it fails, values stay masked | — |
 | **HMAC-SHA-256 for API keys, scrypt for passwords** | bcrypt for both | Keys are 256 random bits, so a fast hash is safe and costs nothing on the hot path | Needs a server pepper kept out of the database | — |
 | **Mock provider for the load test** (§17) | Real providers | Free-tier quotas (10 RPM on Groq) make 50 real concurrent streams impossible; a known latency isolates gateway overhead | Doesn't measure provider behaviour under load (covered by a small real run) | Paid quotas available |
+| **Circuit breaker per model** (§6.8) | Per provider | Limits and outages are per model (a Gemini model's "high demand" 503 leaves the others working); a per-provider breaker would drop healthy models | More keys and state; a provider-wide outage opens each model separately (401/403 still force-opens them all at once) | — |
+| **Retry budget per gateway process** (§6.4) | Shared counter in Redis | No Redis call before a retry; each replica alone already bounds the extra load to 5 + 20% | The cluster-wide limit is that bound × replicas | Many replicas behind one provider quota |
+| **429 `providers_rate_limited` when every provider is rate limiting** (§6.3) | Always 502 when all fail | 429 + `Retry-After` tells clients and SDKs exactly what fixes it (waiting) and when | One more code to document; any non-429 failure in the mix still gives 502, so mixed outages are never reported as "just wait" | — |
 | **One EC2 host + Docker Compose** (§15) | ECS / Kubernetes | Fits the budget and timeline; easy to explain and reproduce | No high availability; host loss = downtime | Real production traffic |
 
 ## 25. README outline

@@ -1,11 +1,26 @@
 import { createPgPool, createRedis } from '@tomato/db';
 import type { Logger } from '@tomato/observability';
-import { ProviderRegistry, RedisThoughtSignatureStore } from '@tomato/providers';
+import {
+  ProviderRegistry,
+  RedisThoughtSignatureStore,
+  configuredRealProviders,
+} from '@tomato/providers';
 import { ConfigSubscriber } from './config/config-subscriber';
 import type { GatewayEnv } from './config/env';
 import { PgApiKeyRepository } from './modules/auth/api-key.repository';
 import { AuthService } from './modules/auth/auth.service';
+import type { RoutingHeaderOptions } from './modules/chat/chat.headers';
 import { ChatService } from './modules/chat/chat.service';
+import {
+  InMemoryHealthStore,
+  RedisHealthStore,
+  ResilientHealthStore,
+} from './resilience/breaker-store';
+import { FailoverExecutor } from './resilience/failover';
+import { RetryBudget } from './resilience/retry-budget';
+import { LatencyStats } from './routing/latency-stats';
+import { PolicyStore } from './routing/policy-store';
+import { loadRoutingPolicies } from './routing/routing-policy.repository';
 
 /** Wires real dependencies from env. The one place that knows concrete classes. */
 export function createContainer(env: GatewayEnv, logger: Logger) {
@@ -26,7 +41,41 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
   });
 
   const authService = new AuthService(new PgApiKeyRepository(pg), { pepper: env.KEY_HASH_PEPPER });
-  const configSubscriber = new ConfigSubscriber(env.REDIS_URL, authService, logger);
+
+  // Routing and resilience (§6). Breaker state is shared through Redis; if
+  // Redis is down each gateway falls back to its own in-memory breakers.
+  const policies = new PolicyStore(() => loadRoutingPolicies(pg), logger);
+  const health = new ResilientHealthStore(
+    new RedisHealthStore(redis),
+    new InMemoryHealthStore(),
+    logger,
+  );
+  const latency = new LatencyStats(redis, () => registry.catalog.list(), logger);
+  const executor = new FailoverExecutor({
+    health,
+    retryBudget: new RetryBudget(),
+    modelsOfProvider: (provider) => registry.catalog.list().filter((m) => m.provider === provider),
+    recordLatency: (spec, kind, ms) => latency.record(spec, kind, ms),
+    rateLimitDefaultWaitMs: env.PROVIDER_RETRY_AFTER_DEFAULT_SECONDS * 1000,
+    logger,
+  });
+  const chatService = new ChatService({
+    registry,
+    policies,
+    health,
+    executor,
+    latencyP50: (spec, kind) => latency.p50(spec, kind),
+  });
+  const routingHeaders: RoutingHeaderOptions = {
+    chaosEnabled: env.ENABLE_CHAOS_HEADER,
+    // Exactly the list GET /api/eval/providers returns (§16).
+    chaosProviders: configuredRealProviders({
+      groqApiKey: env.GROQ_API_KEY,
+      geminiApiKey: env.GEMINI_API_KEY,
+    }),
+  };
+
+  const configSubscriber = new ConfigSubscriber(env.REDIS_URL, authService, policies, logger);
 
   return {
     pg,
@@ -34,7 +83,15 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
     redis,
     registry,
     authService,
-    chatService: new ChatService(registry, env.DEFAULT_MODEL),
+    chatService,
+    routingHeaders,
+    /** Loads what must be in memory before the first request. */
+    async start() {
+      await policies.init();
+      latency.start();
+      // Subscribe before serving traffic, so no revocation can be missed in between.
+      await configSubscriber.start();
+    },
     readinessChecks: {
       postgres: async () => {
         await pg.query('SELECT 1');
@@ -44,6 +101,7 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
       },
     },
     async close() {
+      latency.stop();
       await configSubscriber.close();
       await registry.close();
       await Promise.allSettled([pg.end(), redis.quit()]);

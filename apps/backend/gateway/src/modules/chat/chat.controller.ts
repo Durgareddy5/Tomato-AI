@@ -1,15 +1,12 @@
 import { newCompletionId } from '@tomato/core';
 import type { Logger } from '@tomato/observability';
-import {
-  ProviderError,
-  UpstreamAbortedError,
-  type CallContext,
-  type ModelSpec,
-} from '@tomato/providers';
+import { ProviderError, UpstreamAbortedError, type CallContext } from '@tomato/providers';
 import type { Request, Response } from 'express';
 import { toClientError } from '../../common/middlewares/error-handler';
+import { formatAttempts } from '../../resilience/failover';
 import { SseWriter } from '../../streaming/sse-writer';
-import type { ChatService } from './chat.service';
+import { parseRoutingHeaders, type RoutingHeaderOptions } from './chat.headers';
+import type { ChatService, Served } from './chat.service';
 import { validateChatRequest } from './chat.validator';
 
 /** HTTP side of POST /v1/chat/completions: parse, call the service, write the response. */
@@ -17,6 +14,7 @@ export class ChatController {
   constructor(
     private readonly service: ChatService,
     private readonly logger: Logger,
+    private readonly routingOptions: RoutingHeaderOptions,
   ) {}
 
   create = async (req: Request, res: Response): Promise<void> => {
@@ -26,6 +24,7 @@ export class ChatController {
 
     let t = performance.now();
     const body = validateChatRequest(req.body);
+    const routing = parseRoutingHeaders(req, this.routingOptions);
     ctx.timings.validate = performance.now() - t;
 
     const call: CallContext = {
@@ -37,15 +36,17 @@ export class ChatController {
     };
 
     if (!body.stream) {
-      const { spec, completion, droppedParams } = await this.service.complete(body, call, ctx);
-      res.set(responseHeaders(spec, droppedParams)).json(completion);
+      const served = await this.service.complete(body, call, ctx, routing);
+      const { completion, droppedParams } = served.value;
+      res.set(responseHeaders(served, droppedParams)).json(completion);
       ctx.timings.overhead = ctx.elapsed() - (ctx.timings.provider ?? 0);
       return;
     }
 
     // Errors up to here (including the first chunk) become normal JSON errors.
-    const { spec, stream, iterator, first } = await this.service.startStream(body, call, ctx);
-    const writer = new SseWriter(res, { headers: responseHeaders(spec, stream.droppedParams) });
+    const served = await this.service.startStream(body, call, ctx, routing);
+    const { spec, stream, iterator, first } = served.value;
+    const writer = new SseWriter(res, { headers: responseHeaders(served, stream.droppedParams) });
     writer.start();
 
     try {
@@ -69,7 +70,9 @@ export class ChatController {
         writer.end();
         return;
       }
-      // The provider failed after the 200 went out: report it in-band.
+      // The provider failed after the 200 went out: no fallback is possible
+      // any more (§5.1). Report it in-band and count it against the model.
+      this.service.recordStreamFailure(spec, error);
       const appError = toClientError(error);
       ctx.outcome.errorKind =
         error instanceof ProviderError ? error.kind : (appError.code ?? 'internal');
@@ -94,10 +97,12 @@ export class ChatController {
   };
 }
 
-function responseHeaders(spec: ModelSpec, droppedParams: string[]): Record<string, string> {
+function responseHeaders(served: Served<unknown>, droppedParams: string[]): Record<string, string> {
   return {
-    'x-tomato-provider': spec.provider,
-    'x-tomato-model': spec.id,
+    'x-tomato-provider': served.spec.provider,
+    'x-tomato-model': served.spec.id,
+    'x-tomato-fallback': String(served.fallbackUsed),
+    'x-tomato-attempts': formatAttempts(served.attempts),
     ...(droppedParams.length > 0 && { 'x-tomato-dropped-params': droppedParams.join(',') }),
   };
 }

@@ -33,6 +33,24 @@ describe('parseRetryAfter', () => {
     expect(parseRetryAfter('soon')).toBeUndefined();
     expect(parseRetryAfter(undefined)).toBeUndefined();
   });
+
+  it("reads Groq's documented format (seconds, e.g. `2`) and decimal seconds", () => {
+    expect(parseRetryAfter(' 2 ')).toBe(2000);
+    expect(parseRetryAfter('7.66')).toBe(7660);
+  });
+
+  it('treats blank, negative or junk values as "no wait given", never as "retry now"', () => {
+    for (const bad of ['', ' ', '-1', '1e3', '2s', 'NaN']) {
+      expect(parseRetryAfter(bad)).toBeUndefined();
+    }
+  });
+
+  it('a 429 without Retry-After (Gemini documents none) has no wait: the gateway default applies', () => {
+    const error = classifyHttpError('gemini', 429, '{"error":{"code":429}}', null);
+    expect(error.kind).toBe('rate_limit');
+    expect(error.retryAfterMs).toBeUndefined();
+    expect(classifyHttpError('groq', 429, '{}', '2').retryAfterMs).toBe(2000);
+  });
 });
 
 describe('classifyThrown', () => {

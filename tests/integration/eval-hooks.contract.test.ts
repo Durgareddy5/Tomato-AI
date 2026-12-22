@@ -25,7 +25,7 @@ import { createApp as createGateway } from '../../apps/backend/gateway/src/app';
 import { ConfigSubscriber } from '../../apps/backend/gateway/src/config/config-subscriber';
 import { PgApiKeyRepository } from '../../apps/backend/gateway/src/modules/auth/api-key.repository';
 import { AuthService } from '../../apps/backend/gateway/src/modules/auth/auth.service';
-import { ChatService } from '../../apps/backend/gateway/src/modules/chat/chat.service';
+import { createTestRouting } from '../../apps/backend/gateway/src/test-support/test-gateway';
 import { hasInfra, integrationEnv } from './infra';
 
 const PEPPER = 'integration-test-pepper-0123456789abcdef';
@@ -79,13 +79,21 @@ describe.skipIf(!hasInfra)('Phase 2: eval hooks, admin API, instant revocation',
       signatureStore: new InMemoryThoughtSignatureStore(),
     });
     auth = new AuthService(new PgApiKeyRepository(pg), { pepper: PEPPER });
-    subscriber = new ConfigSubscriber(integrationEnv.redisUrl ?? '', auth, silent);
+    // Routing over mock models only: this suite is about keys, not routing.
+    const routing = await createTestRouting(registry);
+    subscriber = new ConfigSubscriber(
+      integrationEnv.redisUrl ?? '',
+      auth,
+      routing.policies,
+      silent,
+    );
     await subscriber.start();
     gw = await listen(
       createGateway({
         logger: silent,
         authService: auth,
-        chatService: new ChatService(registry, 'mock-fast'),
+        chatService: routing.chatService,
+        routingHeaders: routing.routingHeaders,
         registry,
         readinessChecks: {},
       }),
@@ -165,7 +173,9 @@ describe.skipIf(!hasInfra)('Phase 2: eval hooks, admin API, instant revocation',
       expect(detail.blocked_topics).toEqual(['competitor pricing', 'crypto trading']); // deduped
 
       const audit = await pg.query(
-        `SELECT action FROM platform.audit_logs WHERE team_id = $1 ORDER BY at`,
+        // Both rows come from one transaction, so `at` (now() = transaction
+        // start) ties; the UUID v7 id breaks the tie in insertion order.
+        `SELECT action FROM platform.audit_logs WHERE team_id = $1 ORDER BY at, id`,
         [teamId],
       );
       expect(audit.rows.map((r) => r.action)).toEqual(['team.create', 'api_key.create']);

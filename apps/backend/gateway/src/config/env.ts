@@ -15,8 +15,14 @@ export const gatewayEnvSchema = baseEnvSchema
     KEY_HASH_PEPPER: z.string().min(32, 'must be at least 32 characters'),
     ENABLE_MOCK_PROVIDER: envFlag(false),
     MOCK_LLM_URL: z.url().default('http://127.0.0.1:8090/v1'),
-    /** Used for `"model": "auto"` and unknown models until routing policies (Phase 3). */
-    DEFAULT_MODEL: z.string().default('gemini-3.1-flash-lite'),
+    /** Honour X-Tomato-Chaos (§6.7). Off unless set; the evaluation deployment sets it. */
+    ENABLE_CHAOS_HEADER: envFlag(false),
+    /**
+     * Wait assumed when a provider's 429 carries no Retry-After: the 429
+     * cooldown for that model, and the Retry-After we send when every
+     * provider is rate limiting and none said how long (§6.3).
+     */
+    PROVIDER_RETRY_AFTER_DEFAULT_SECONDS: z.coerce.number().int().min(1).max(60).default(5),
     /** Number of proxy hops in front of the gateway (Caddy = 1). */
     TRUST_PROXY_HOPS: z.coerce.number().int().min(0).default(0),
     SHUTDOWN_GRACE_MS: z.coerce.number().int().min(0).default(25_000),
