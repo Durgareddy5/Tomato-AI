@@ -87,6 +87,35 @@ describe('per-key RPM (§7.1)', () => {
     expect((await chat(b)).res.status).toBe(200);
     expect((await chat(a)).res.status).toBe(429);
   });
+
+  it("a client's X-Request-Id is never our id: repeating it dodges neither the limit nor the charge", async () => {
+    // Budgets, the RPM window, the settle marker and the ledger are keyed on
+    // our request id. If a client could choose it, one repeated value would
+    // collapse the window to one entry and make every later settle a no-op.
+    const key = teamKey({ rpm: 2, budgets: monthly(5) });
+    const send = () =>
+      fetch(`${gw.baseUrl}/v1/chat/completions`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${key}`,
+          'content-type': 'application/json',
+          'x-request-id': 'client-chosen-id-0001',
+        },
+        body: JSON.stringify({ model: 'auto', messages: [{ role: 'user', content: 'hi' }] }),
+      });
+    const served = [await send(), await send()];
+    expect(served.map((r) => r.status)).toEqual([200, 200]);
+    expect((await send()).status).toBe(429);
+
+    const ids = served.map((r) => r.headers.get('x-tomato-request-id')!);
+    expect(new Set(ids).size).toBe(2);
+    expect(ids).not.toContain('client-chosen-id-0001');
+    for (const id of ids) {
+      const log = await gw.finalLog(id);
+      expect(log.clientRequestId).toBe('client-chosen-id-0001'); // kept for correlation only
+      expect((log.billing as { status: string }).status).toBe('settled'); // each one charged
+    }
+  });
 });
 
 describe('output caps (§7.2, §15A)', () => {

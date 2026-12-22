@@ -12,3 +12,5 @@ export * from './money/cost';
 export * from './usage-events';
 export * from './billing/periods';
 export * from './billing/budget-keys';
+export * from './traces/trace-events';
+export * from './traces/latency-histogram';

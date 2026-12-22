@@ -54,7 +54,13 @@ export interface RequestOutcome {
 }
 
 export interface RequestContext {
+  /**
+   * Ours, always generated here: budgets, the RPM window, the settle marker
+   * and the ledger are keyed on it, so a client must never choose it.
+   */
   requestId: string;
+  /** The client's X-Request-Id, if valid: kept only to correlate with the client's logs. */
+  clientRequestId?: string;
   /** performance.now() at arrival: all timings are relative to it. */
   startedAt: number;
   /** Named durations in ms (auth, validate, provider_ttft, gateway_ttft, …). */
@@ -84,11 +90,13 @@ const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{8,128}$/;
 export function requestContext(logger: Logger) {
   return (req: Request, res: Response, next: NextFunction) => {
     const incoming = req.get('x-request-id');
-    const requestId = incoming && REQUEST_ID_PATTERN.test(incoming) ? incoming : newRequestId();
+    const clientRequestId = incoming && REQUEST_ID_PATTERN.test(incoming) ? incoming : undefined;
+    const requestId = newRequestId();
     const startedAt = performance.now();
 
     req.ctx = {
       requestId,
+      ...(clientRequestId && { clientRequestId }),
       startedAt,
       timings: {},
       outcome: {},
@@ -113,6 +121,7 @@ export function requestContext(logger: Logger) {
         logger.info(
           {
             requestId,
+            ...(clientRequestId && { clientRequestId }),
             method: req.method,
             path: req.path,
             status: res.statusCode,

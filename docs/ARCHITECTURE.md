@@ -169,7 +169,7 @@ A module gets a `dto` file only when it returns API output (e.g. gateway `auth` 
 
 | # | Stage | Does | Failure response |
 |---|---|---|---|
-| 1 | request-id | Attaches `x-request-id`, starts the timers | n/a |
+| 1 | request-id | Generates our request id (returned as `X-Tomato-Request-Id`) and starts the timers. Budgets, the RPM window, the settle marker and the ledger are keyed on it, so it is **never** taken from the client: a client's `X-Request-Id` is kept only as `client_request_id`, for correlation | n/a |
 | 2 | validate | zod check against the OpenAI request schema | 400 `invalid_request_error` |
 | 3 | auth | `sha256(key)` → team + policy, read from in-memory config | 401 |
 | 4 | admission | **One** Redis Lua call: the key's sliding-window RPM, release of expired reservations, and the team's budget counters (§7.1–7.2). If Redis is down: per-process RPM, and **503** for teams with a budget (fail closed) | 429 `rate_limit_exceeded` + `Retry-After`; 503 `budget_unavailable` |
@@ -606,15 +606,15 @@ A test checks that each of these paths produces exactly one trace.
 
 | Group | Fields |
 |---|---|
-| Identity | `trace_id`, `span_id`, `parent_span_id` (W3C / OpenTelemetry model), `request_id`, `session_id`, `team`, `key_id`, `route` |
+| Identity | `request_id` (ours: **one row per gateway request**), `trace_id`, `span_id`, `parent_span_id` (W3C / OpenTelemetry model; many requests share a `trace_id`, e.g. every call of one agent conversation), `client_request_id` (the client's `X-Request-Id`), `session_id`, `team`, `key_id`, `key_prefix`, `route` |
 | Routing | `model_requested`, `provider`, `model`, `routing_reason`, `fallback_used`, `attempts[]` (provider, model, outcome / error class, HTTP status, provider `Retry-After`, ms, retry used), `skipped[]` (model, provider, reason), `chaos`, `breaker_states` |
 | Usage | `input_tokens`, `output_tokens`, `cost_inr`, `usage_estimated` |
 | Latency | `latency_ms`, `ttft_ms`, `provider_latency_ms`, `overhead_ms`, **`timings`** (per stage, below) |
 | Cache | `cache_decision` (`hit` · `miss` · `bypass:<reason>`), `cache_write`, `similarity` |
 | Guardrails | `pii_types` (types only, never values), `blocked_topic`, `schema_valid`, `repair_used` |
 | Prompt | `prompt_name`, `prompt_label`, `prompt_version` |
-| Outcome | `status` (success · client_error · rate_limited · budget_exceeded · providers_rate_limited · policy_blocked · provider_failed · client_aborted), `http_status`, `error_class`, `stream` |
-| Content | Tokenized and truncated (≈500 characters) prompt and response previews, subject to sampling (10.5) |
+| Outcome | `status` (success · client_error · auth_error · rate_limited · budget_exceeded · budget_unavailable · providers_rate_limited · policy_blocked · provider_failed · client_aborted · server_error), `http_status`, `error_code`, `stream` |
+| Content | Tokenized and truncated (≈500 characters) prompt and response previews, subject to sampling (10.5). **From Phase 7**, when the PII tokenizer exists: until then traces carry no prompt or response text at all |
 
 **Per-stage timing breakdown (`timings`)**, which answers "was the provider slow? did we retry? did the cache step take long?":
 ```json
@@ -642,14 +642,15 @@ session abc · "refund order 12345" · 8.1 s
 ### 10.3 Async pipeline: never blocks a request
 - **Request finalizer: tracing is independent of response delivery.** Node's `finish` event fires only when a response was fully delivered, so relying on it alone would lose traces for aborted or broken requests. Each request has a trace context created at the start, and a `finalize()` runs on **whichever happens first**: `finish` (delivered), `close` (client gone) or an error. A once-only flag guarantees exactly one emission. The `usage` (money) events use the same finalizer, so billing never depends on delivery either.
 - **Gateway:** the finalizer does `XADD traces MAXLEN ~1e6` without awaiting it. If Redis is down, traces go to a bounded in-memory ring buffer (5,000 entries); when it's full they are dropped and counted in `traces_dropped`. Payload size is capped.
-- **Worker:** `XREADGROUP COUNT 100 BLOCK 2000` → one multi-row `INSERT … ON CONFLICT (trace_id) DO NOTHING` → updates the rollups (10.4) → `XACK` after the commit. `XAUTOCLAIM` reclaims messages left pending by a crashed worker. Delivery is at-least-once; the idempotent insert makes it effectively exactly-once.
-- **Storage:** `traces` and `trace_spans` are partitioned by day. **Retention** is 30 days, by dropping partitions (instant, unlike `DELETE`).
+- **Worker:** `XREADGROUP COUNT 100 BLOCK 2000` → one multi-row `INSERT … ON CONFLICT (request_id, created_at) DO NOTHING` → updates the rollups (10.4) → `XACK` after the commit. `XAUTOCLAIM` reclaims messages left pending by a crashed worker. Delivery is at-least-once; the idempotent insert makes it effectively exactly-once.
+- **Storage:** `traces`, `trace_attempts` and `trace_spans` are partitioned by **UTC day**. **Retention** is 30 days, by dropping partitions (instant, unlike `DELETE`). There is no default partition (rows in it would block creating their day's partition later): `obs.ensure_day_partitions(day)` creates them ahead of time, safe when two workers race (§13.5).
 - **Production path:** ClickHouse for the trace store, and Kafka or Kinesis if one Redis stream isn't enough.
 
 ### 10.4 Correct percentiles at scale
 - **p50** = half the requests finished within this time; **p95** = 95% did; **p99** = 99% did. We track the tail (p95/p99) because averages hide the slow requests users actually notice.
 - **p95s can't be averaged.** The average of per-minute p95s is not the hourly p95.
 - So the worker maintains **per-minute rollups with fixed log-scale latency histograms**, per team × provider × model × route. Histograms add together correctly, so any time window's p50/p95/p99 is computed from the merged buckets. Raw traces stay available for drill-down.
+- **Buckets** (`@tomato/core` `latency-histogram.ts`): 164 buckets, `[0, 0.25 ms)`, then each 2^(1/8) wider (+9.05%) up to ~312 s, the last open-ended. A quantile is read inside the bucket that holds the exact value (nearest rank, linear interpolation within the bucket), so it is **within 9.05% of the exact value** for any window and any number of requests; a test checks this on random log-normal latencies. The layout is part of the stored data: a new layout needs new columns.
 - Small windows can use exact `percentile_cont` on raw rows. At ClickHouse scale, `quantileTDigest` does the same job.
 
 ### 10.5 Sampling and privacy
@@ -898,17 +899,19 @@ eval_runs ────────────────┘ ──< eval_resul
 | `feedback` | `trace_id`, `score`, `comment`, `created_at` | §19 |
 
 ### 13.5 `obs`: traces and metrics
+Migration 006. Written only by the trace worker, from the `traces` stream.
+
 | Table | Design |
 |---|---|
-| `traces` | Partitioned **by day** on `created_at`; fields from §10.1; `timings` as `jsonb` |
-| `trace_attempts` | `trace_id`, `created_at`, `attempt_no`, `provider`, `model`, `outcome` (success · error class), `http_status`, `ttft_ms`, `duration_ms`, `retry`, `chaos`; partitioned by day; index `(provider, model, created_at)` | One row per provider attempt. A provider's **real** error rate must include failed attempts that a fallback rescued; those never show as the trace's provider |
-| `trace_spans` | `trace_id`, `span_id`, `parent_span_id`, `name`, `kind` (llm/tool), `start`, `duration_ms`, `attrs jsonb`; partitioned by day |
-| `metrics_rollup_1m` | PK (minute, team, provider, model, route) + counters (requests, 4xx, 429, 5xx, fallbacks, cache hits, cacheable, tokens, ₹) + histogram arrays (latency, overhead, TTFT) |
+| `traces` | **One row per gateway request**, PK `(request_id, created_at)`; partitioned by UTC day on `created_at` (arrival time). Fields from §10.1: W3C ids (checked as lowercase hex), `client_request_id`, team, key prefix, status (the same list as `TRACE_STATUSES` in `@tomato/core`, kept in step by a test), routing, `attempt_count`, `skipped jsonb`, `chaos`, the output cap, tokens, `cost_inr numeric(28,16)` (the ledger's exact figure), latency / TTFT / provider / overhead ms, `timings jsonb`. Indexes: `(created_at)`, `(team_id, created_at)`, `(status, created_at)`, `(trace_id)` for waterfalls, `(session_id)` |
+| `trace_attempts` | One row per provider attempt: `request_id`, `created_at` (the trace's, so the same partition), `attempt_no`, `team_id`, `provider`, `model`, `outcome` (ok · chaos · budget · error kind), `http_status`, `retry_after_ms`, `duration_ms`, `retry`; partitioned by day; index `(provider, model, created_at)`. A provider's **real** error rate must include failed attempts that a fallback rescued; those never show as the trace's provider |
+| `trace_spans` | The agent's own spans (Phase 10): `trace_id`, `span_id`, `parent_span_id`, `created_at` (start), `session_id`, `team_id`, `name`, `kind` (agent · tool), `status`, `duration_ms`, `attrs jsonb`; partitioned by day. The agent's LLM calls are **not** repeated here: each is a gateway request with its own `traces` row in the same trace. A waterfall is `traces` + `trace_spans` of one `trace_id` |
+| `metrics_rollup_1m` | PK `(minute, team_id, provider, model, route)`, all NOT NULL: `''` = none, and the nil UUID is the "team" of requests that failed authentication. Counters: requests, successes, 4xx (except 429), 429, 5xx, client aborts, fallbacks, streams, estimated usage, tokens, `cost_inr`, latency sum; histograms `latency_hist`, `ttft_hist`, `overhead_hist` (`integer[164]`, §10.4) |
 
-- **Partition key in unique constraints:** Postgres requires the partition key in every unique constraint on a partitioned table, so the PK is `(trace_id, created_at)`. `created_at` comes from the event itself, so a redelivered message has the same value and `ON CONFLICT DO NOTHING` still removes the duplicate.
-- **Indexes:** `(team_id, created_at)`, `(session_id)` for waterfalls, `(status, created_at)` for error views.
-- **Partition upkeep:** the worker creates upcoming daily partitions ahead of time and drops partitions older than 30 days (instant, unlike `DELETE`).
-- **Rollups:** an `UPSERT` adds counters and histogram arrays element by element. Percentiles for any window come from the merged histograms (§10.4).
+- **Partition key in unique constraints:** Postgres requires the partition key in every unique constraint on a partitioned table, so it is part of each PK. `created_at` comes from the event itself, so a redelivered message has the same value and `ON CONFLICT DO NOTHING` still removes the duplicate.
+- **No default partition:** rows in one would block creating their day's partition later. A row for a day without a partition is refused.
+- **Partition upkeep:** `obs.ensure_day_partitions(day)` creates the day's partition of all three tables. Existing partitions are skipped without locking anything (creating one locks the parent table). Two workers racing for the same day are serialized by an advisory lock, and "already exists" counts as done; a re-check alone isn't enough (inside one function call the catalog lookup can miss the other worker's new table), which an integration test of the race reproduces. The migration creates yesterday to two days ahead; the worker keeps creating them ahead. `obs.drop_partitions_before(cutoff)` drops whole days (retention 30 days).
+- **Rollups:** an `UPSERT` adds counters, and `obs.add_counts` adds the histogram arrays element by element. Percentiles for any window come from the merged histograms (§10.4).
 
 ### 13.6 `refund`: mock business application
 ```
@@ -945,7 +948,7 @@ customers ──< orders ──< refunds (unique order_id)
 | `pii:{team}:{scope}:{token}` | String (AES-GCM ciphertext) | PII vault | 24 h |
 | `idem:{team}:{key}` | String (response or in-flight marker) | `Idempotency-Key` | 24 h |
 | `negkey:{hash}` | String | Negative cache for invalid keys | 60 s |
-| `traces` | Stream, consumer group `trace-workers` | Trace queue (may be sampled or dropped under pressure) | MAXLEN ~1e6 |
+| `traces` | Stream (field `e`: versioned JSON trace event, `@tomato/core` `trace-events.ts`), consumer group `trace-workers` | One event per gateway request → `obs.traces` / `trace_attempts` / rollups. May be dropped under pressure: observability, not money | MAXLEN ~1e6 |
 | `usage` | Stream (field `e`: versioned JSON event), consumer group `ledger-writers` | Reserve, settle and expire events, appended inside the budget Lua scripts → `usage_reservations` / `usage_ledger`. **Never sampled, never dropped**: an entry is deleted (`XACK` + `XDEL`) only after its rows are committed | Deleted after commit |
 | `usage:dead` | Stream | Usage entries that can never be written (invalid, or a permanent data error), kept with the reason for an operator | None |
 | `config:snapshot` | String (versioned JSON) | Full configuration snapshot written by the control plane; gateway replicas start from it even if Postgres is down | n/a |
