@@ -1,14 +1,17 @@
-import { Router, type RequestHandler } from 'express';
+import { Router } from 'express';
+import type { AccessGuards } from '../../common/middlewares/access';
 import type { PromptsController } from './prompts.controller';
 
-/** Admin routes of the prompt registry; auth per route, as in teams.routes.ts. */
-export function promptsRoutes(controller: PromptsController, requireAdmin: RequestHandler): Router {
+/** The prompt registry: members read, owners and admins add versions and move labels (§20). */
+export function promptsRoutes(controller: PromptsController, access: AccessGuards): Router {
   const router = Router();
-  router.get('/teams/:id/prompts', requireAdmin, controller.list);
-  router.post('/teams/:id/prompts', requireAdmin, controller.create);
-  router.get('/teams/:id/prompts/:name', requireAdmin, controller.get);
-  router.post('/teams/:id/prompts/:name/versions', requireAdmin, controller.createVersion);
-  router.get('/teams/:id/prompts/:name/versions/:version', requireAdmin, controller.getVersion);
-  router.put('/teams/:id/prompts/:name/labels/:label', requireAdmin, controller.moveLabel);
+  const read = access.team('read');
+  const manage = access.team('manage');
+  router.get('/teams/:id/prompts', read, controller.list);
+  router.post('/teams/:id/prompts', manage, controller.create);
+  router.get('/teams/:id/prompts/:name', read, controller.get);
+  router.post('/teams/:id/prompts/:name/versions', manage, controller.createVersion);
+  router.get('/teams/:id/prompts/:name/versions/:version', read, controller.getVersion);
+  router.put('/teams/:id/prompts/:name/labels/:label', manage, controller.moveLabel);
   return router;
 }

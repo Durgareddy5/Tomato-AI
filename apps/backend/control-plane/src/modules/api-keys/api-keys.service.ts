@@ -63,6 +63,42 @@ export class ApiKeysService {
     return apiKeysRepository.listByTeam(this.pool, teamId);
   }
 
+  teamOf(keyId: string): Promise<string | undefined> {
+    return apiKeysRepository.teamOf(this.pool, keyId);
+  }
+
+  /**
+   * Renames a key or changes its RPM. A revoked key stays revoked (it can
+   * be renamed, not limited: it serves nothing). Gateways cache key records,
+   * so `team.updated` makes every gateway re-read the team's keys now.
+   */
+  async update(
+    keyId: string,
+    change: { name?: string | undefined; rpm?: number | undefined },
+    actor: string,
+  ): Promise<ApiKey> {
+    const key = await withTransaction(this.pool, async (db) => {
+      const before = await apiKeysRepository.findForUpdate(db, keyId);
+      if (!before) throw Errors.notFound('API key not found.', 'api_key_not_found');
+      if (change.rpm !== undefined && before.status === 'revoked') {
+        throw Errors.invalidRequest('rpm: a revoked key serves no requests.', 'rpm', 'key_revoked');
+      }
+      const after = await apiKeysRepository.update(db, keyId, change);
+      await writeAudit(db, {
+        actor,
+        teamId: after.teamId,
+        action: 'api_key.update',
+        entity: 'api_key',
+        entityId: after.id,
+        before: { name: before.name, rpm: before.rpm },
+        after: { name: after.name, rpm: after.rpm },
+      });
+      return after;
+    });
+    await this.publisher.publish({ type: 'team.updated', teamId: key.teamId });
+    return key;
+  }
+
   /**
    * Revokes a key and tells every gateway to forget it now (§5.2).
    * Order matters: commit first, then publish, so a gateway that re-reads

@@ -27,3 +27,28 @@ export function limitPerIp(perMinute: number, now: () => number = Date.now) {
     next();
   };
 }
+
+/**
+ * Fixed window per key, in memory: slows password guessing. Called with
+ * the client IP and with the email, so neither one IP nor one account can
+ * be tried more than `perMinute` times a minute.
+ */
+export function attemptLimiter(perMinute: number, now: () => number = Date.now) {
+  const windows = new Map<string, { start: number; count: number }>();
+  return (key: string) => {
+    const t = now();
+    let w = windows.get(key);
+    if (!w || t - w.start >= 60_000) {
+      if (windows.size > 10_000) windows.clear(); // bound memory
+      w = { start: t, count: 0 };
+      windows.set(key, w);
+    }
+    w.count += 1;
+    if (w.count > perMinute) {
+      throw Errors.rateLimited(
+        'Too many sign-in attempts. Try again in a minute.',
+        (w.start + 60_000 - t) / 1000,
+      );
+    }
+  };
+}

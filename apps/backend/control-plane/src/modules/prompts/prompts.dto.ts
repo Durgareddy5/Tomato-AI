@@ -20,6 +20,7 @@ export const toVersionSummaryDto = (v: PromptVersionSummary) => ({
   version: v.version,
   message: v.message,
   author: v.author,
+  author_name: v.authorName ?? null,
   created_at: v.createdAt.toISOString(),
 });
 
@@ -42,5 +43,6 @@ export const toPromotionDto = (p: Promotion) => ({
   eval_run_id: p.evalRunId,
   reason: p.reason,
   actor: p.actor,
+  actor_name: p.actorName ?? null,
   at: p.at.toISOString(),
 });

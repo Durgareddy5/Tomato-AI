@@ -25,7 +25,10 @@ export interface PromptVersion {
 export type PromptVersionSummary = Pick<
   PromptVersion,
   'id' | 'version' | 'message' | 'author' | 'createdAt'
->;
+> & {
+  /** The author's name when the author is a console user; null for scripts and the admin token. */
+  authorName?: string | null;
+};
 
 export interface PromptLabel {
   label: string;
@@ -42,5 +45,7 @@ export interface Promotion {
   evalRunId: string | null;
   reason: string;
   actor: string;
+  /** The actor's name when the actor is a console user. */
+  actorName?: string | null;
   at: Date;
 }

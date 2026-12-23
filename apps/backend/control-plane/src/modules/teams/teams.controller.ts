@@ -11,10 +11,18 @@ import {
 import { toCacheDto, toGuardrailsDto, type TeamsService } from './teams.service';
 import { toBudgetDto } from '../budgets/budgets.dto';
 import { toTeamDto } from './teams.dto';
-import { createKeyBody, createTeamBody, updateTeamBody, uuidParam } from './teams.validator';
+import { principalOf } from '../../common/middlewares/access';
+import { isPlatformAdmin, teamAccess } from '../auth/auth.model';
+import {
+  createKeyBody,
+  createTeamBody,
+  updateKeyBody,
+  updateTeamBody,
+  uuidParam,
+} from './teams.validator';
 
 /**
- * Admin API for teams and keys. An invalid id is a 404, never a database
+ * Teams and keys (access per route: teams.routes.ts). An invalid id is a 404, never a database
  * error: ids are validated before they reach SQL.
  */
 export class TeamsController {
@@ -23,8 +31,25 @@ export class TeamsController {
     private readonly apiKeys: ApiKeysService,
   ) {}
 
-  list = async (_req: Request, res: Response) => {
-    res.json({ data: (await this.teams.list()).map(toTeamDto) });
+  /** Platform admins see every team; a member sees their own teams. */
+  list = async (req: Request, res: Response) => {
+    const p = principalOf(req);
+    const all = await this.teams.list();
+    const visible = isPlatformAdmin(p) ? all : all.filter((t) => teamAccess(p, t.id));
+    res.json({ data: visible.map(toTeamDto) });
+  };
+
+  members = async (req: Request, res: Response) => {
+    const rows = await this.teams.members(idOf(req));
+    res.json({
+      data: rows.map((m) => ({
+        user_id: m.user_id,
+        email: m.email,
+        name: m.name,
+        role: m.role,
+        last_login_at: m.last_login_at?.toISOString() ?? null,
+      })),
+    });
   };
 
   create = async (req: Request, res: Response) => {
@@ -119,6 +144,11 @@ export class TeamsController {
     const body = parseRequest(createKeyBody, req.body ?? {});
     const issued = await this.apiKeys.issue(idOf(req), body, actorOf(req));
     res.status(201).json({ api_key: issued.rawKey, key: toApiKeyDto(issued.key) });
+  };
+
+  updateKey = async (req: Request, res: Response) => {
+    const body = parseRequest(updateKeyBody, req.body ?? {});
+    res.json({ key: toApiKeyDto(await this.apiKeys.update(idOf(req), body, actorOf(req))) });
   };
 
   revokeKey = async (req: Request, res: Response) => {

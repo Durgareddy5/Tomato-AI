@@ -1,10 +1,18 @@
-import { Router, type RequestHandler } from 'express';
+import { Router } from 'express';
+import type { AccessGuards } from '../../common/middlewares/access';
 import type { TracesController } from './traces.controller';
 
-/** Admin routes (§10.6): auth per route, so unknown /api/* paths stay 404. */
-export function tracesRoutes(controller: TracesController, requireAdmin: RequestHandler): Router {
+/**
+ * Trace drill-down (§10.6), guarded per route. A member lists their team's
+ * traces (`team_id` required) and opens a trace only of their teams (the
+ * controller checks the trace's team).
+ */
+export function tracesRoutes(controller: TracesController, access: AccessGuards): Router {
   const router = Router();
-  router.get('/traces', requireAdmin, controller.list);
-  router.get('/traces/:requestId', requireAdmin, controller.get);
+  router.get('/traces', access.teamQuery, controller.list);
+  router.get('/traces/:requestId', access.signedIn, controller.get);
+  router.get('/sessions', access.teamQuery, controller.sessions);
+  // The team is required for everyone (a session id is unique only per team): checked in the handler.
+  router.get('/sessions/:sessionId', access.signedIn, controller.session);
   return router;
 }

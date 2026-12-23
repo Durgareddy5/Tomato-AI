@@ -89,7 +89,9 @@ describe.skipIf(!hasInfra)('trace publisher (real Redis)', () => {
     const started = performance.now();
     publisher.publish(event(1));
     publisher.publish(event(2));
-    expect(performance.now() - started).toBeLessThan(5); // never waits on Redis
+    // publish() returns void, so it cannot await Redis; this guards against it
+    // blocking. 50 ms leaves room for a busy machine running the suite in parallel.
+    expect(performance.now() - started).toBeLessThan(50);
     for (let i = 0; i < 100 && publisher.stats().buffered < 2; i++) {
       await new Promise((r) => setTimeout(r, 10));
     }

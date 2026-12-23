@@ -6,8 +6,11 @@ import type { ControlPlaneEnv } from './config/env';
 import { AnalyticsRepository } from './modules/analytics/analytics.repository';
 import { PipelineHealth } from './modules/analytics/pipeline-health';
 import { ApiKeysService } from './modules/api-keys/api-keys.service';
+import { AdminSessionService } from './modules/auth/session.service';
+import { BudgetsService } from './modules/budgets/budgets.service';
 import { EvalsService } from './modules/evals/evals.service';
 import { PromptsService } from './modules/prompts/prompts.service';
+import { RoutingService } from './modules/routing/routing.service';
 import { TeamsService } from './modules/teams/teams.service';
 import { TracesRepository } from './modules/traces/traces.repository';
 
@@ -31,6 +34,9 @@ export function createContainer(env: ControlPlaneEnv, logger: Logger) {
     traces: new TracesRepository(pg),
     prompts: new PromptsService(pg, publisher),
     evals: new EvalsService(pg),
+    sessions: new AdminSessionService(pg, env.ADMIN_SESSION_TTL_HOURS * 3_600_000),
+    budgets: new BudgetsService(pg, publisher),
+    routing: new RoutingService(pg, publisher),
     pipeline: new PipelineHealth({ redis, db: pg }),
     providers: configuredRealProviders({
       groqApiKey: env.GROQ_API_KEY,

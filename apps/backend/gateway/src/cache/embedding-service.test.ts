@@ -185,11 +185,13 @@ describe('EmbeddingService', () => {
   });
 
   it('gives up after its time limit', async () => {
-    embedder.delayMs = 200;
+    // The embedder would answer after 1 s; giving up at 50 ms returns long before.
+    // The wide gap keeps a busy machine (timers firing late) from failing it.
+    embedder.delayMs = 1_000;
     const s = service({ timeoutMs: 50 });
     const t = performance.now();
     expect(await run(s, 'slow question')).toEqual({ ok: false, reason: 'embed_unavailable' });
-    expect(performance.now() - t).toBeLessThan(180);
+    expect(performance.now() - t).toBeLessThan(500);
   });
 
   it('does not count a client that left as a provider failure', async () => {

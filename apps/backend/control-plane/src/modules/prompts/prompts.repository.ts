@@ -80,8 +80,12 @@ export const promptsRepository = {
 
   async listVersions(db: Queryable, promptId: string): Promise<PromptVersionSummary[]> {
     const { rows } = await db.query<PromptVersionSummary>(
-      `SELECT id, version, message, author, created_at AS "createdAt"
-         FROM platform.prompt_versions WHERE prompt_id = $1 ORDER BY version DESC`,
+      // The author is a user id or a script name: the name, when it is a user, for the console.
+      `SELECT v.id, v.version, v.message, v.author, u.name AS "authorName",
+              v.created_at AS "createdAt"
+         FROM platform.prompt_versions v
+         LEFT JOIN platform.users u ON u.id::text = v.author
+        WHERE v.prompt_id = $1 ORDER BY v.version DESC`,
       [promptId],
     );
     return rows;
@@ -164,8 +168,9 @@ export const promptsRepository = {
   async listPromotions(db: Queryable, promptId: string, limit = 50): Promise<Promotion[]> {
     const { rows } = await db.query<Promotion>(
       `SELECT p.id, p.label, f.version AS "fromVersion", t.version AS "toVersion",
-              p.eval_run_id AS "evalRunId", p.reason, p.actor, p.at
+              p.eval_run_id AS "evalRunId", p.reason, p.actor, u.name AS "actorName", p.at
          FROM platform.prompt_promotions p
+         LEFT JOIN platform.users u ON u.id::text = p.actor
          LEFT JOIN platform.prompt_versions f ON f.id = p.from_version_id
          JOIN platform.prompt_versions t ON t.id = p.to_version_id
         WHERE p.prompt_id = $1

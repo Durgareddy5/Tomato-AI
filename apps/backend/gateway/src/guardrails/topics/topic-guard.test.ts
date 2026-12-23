@@ -87,8 +87,11 @@ describe('blocked topics: phrase matching', () => {
   it('stays fast: 100 topics over a 100 KB message', () => {
     const topics = Array.from({ length: 100 }, (_, i) => `topic number ${i} phrase`);
     const text = 'lorem ipsum dolor sit amet '.repeat(4000);
-    const started = performance.now();
+    // CPU time, not wall-clock: the whole suite runs in parallel, and time spent
+    // waiting for a core is not the guard's. Alone this takes about 150 ms.
+    const started = process.cpuUsage();
     expect(findBlockedTopic(text, topics)).toBeUndefined();
-    expect(performance.now() - started).toBeLessThan(1_000);
+    const used = process.cpuUsage(started);
+    expect((used.user + used.system) / 1_000).toBeLessThan(1_000);
   });
 });

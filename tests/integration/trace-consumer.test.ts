@@ -29,7 +29,7 @@ import {
   testRequestId,
   testUuid,
 } from '../../apps/backend/gateway/src/test-support/test-ids';
-import { hasInfra, integrationEnv } from './infra';
+import { DDL_TEST_TIMEOUT_MS, hasInfra, integrationEnv, lockTraceTables } from './infra';
 
 /**
  * The trace writer end to end (§10.3): stream entries -> obs.traces,
@@ -414,60 +414,65 @@ describe.skipIf(!hasInfra)('trace consumer (real Redis + Postgres)', () => {
     expect(fields[fields.indexOf('reason') + 1]).toBe('could not decode: Error: unexpected shape');
   });
 
-  it('maintenance: partitions ahead, old days dropped, old rollups deleted (1999, rolled back)', async () => {
-    const client: PgClient = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      const now = Date.parse('1999-06-15T12:00:00Z');
-      const team = testUuid();
-      // A day past the 30-day retention, and two rollup rows around the 90-day cutoff.
-      await client.query(`SELECT obs.ensure_day_partitions('1999-05-10')`);
-      for (const minute of ['1999-03-16T00:00:00Z', '1999-03-18T00:00:00Z']) {
-        await client.query(
-          `INSERT INTO obs.metrics_rollup_1m VALUES ($1, $2, 'p', 'm', '', 1, 1, 0, 0, 0, 0, 0, 0, 0,
+  it(
+    'maintenance: partitions ahead, old days dropped, old rollups deleted (1999, rolled back)',
+    { timeout: DDL_TEST_TIMEOUT_MS },
+    async () => {
+      const client: PgClient = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await lockTraceTables(client); // creates and drops partitions: see lockTraceTables
+        const now = Date.parse('1999-06-15T12:00:00Z');
+        const team = testUuid();
+        // A day past the 30-day retention, and two rollup rows around the 90-day cutoff.
+        await client.query(`SELECT obs.ensure_day_partitions('1999-05-10')`);
+        for (const minute of ['1999-03-16T00:00:00Z', '1999-03-18T00:00:00Z']) {
+          await client.query(
+            `INSERT INTO obs.metrics_rollup_1m VALUES ($1, $2, 'p', 'm', '', 1, 1, 0, 0, 0, 0, 0, 0, 0,
              0, 0, 0, 1, $3, $3, $3)`,
-          [minute, team, emptyHistogram()],
+            [minute, team, emptyHistogram()],
+          );
+        }
+
+        const maintenance = new TraceMaintenance({
+          db: client,
+          partitions: new TracePartitions(client),
+          logger: silent,
+          traceRetentionDays: 30,
+          rollupRetentionDays: 90,
+          now: () => now,
+        });
+        expect(await maintenance.runOnce()).toEqual({
+          partitionsCreated: 9, // 3 tables x (15, 16, 17 June)
+          partitionsDropped: 3, // 3 tables x 10 May
+          rollupsDeleted: 1, // 16 March; 18 March is within 90 days
+          cacheEntriesDeleted: 0, // nothing expires before 1999
+        });
+        const parts = await client.query<{ relname: string }>(
+          `SELECT relname FROM pg_class WHERE relname ~ '^traces_1999' AND relkind = 'r' ORDER BY 1`,
         );
+        expect(parts.rows.map((r) => r.relname)).toEqual([
+          'traces_19990615',
+          'traces_19990616',
+          'traces_19990617',
+        ]);
+        const left = await client.query(
+          `SELECT minute FROM obs.metrics_rollup_1m WHERE team_id = $1`,
+          [team],
+        );
+        expect(left.rows).toEqual([{ minute: new Date('1999-03-18T00:00:00Z') }]);
+
+        // Run again: nothing left to do.
+        expect(await maintenance.runOnce()).toEqual({
+          partitionsCreated: 0,
+          partitionsDropped: 0,
+          rollupsDeleted: 0,
+          cacheEntriesDeleted: 0,
+        });
+      } finally {
+        await client.query('ROLLBACK');
+        client.release();
       }
-
-      const maintenance = new TraceMaintenance({
-        db: client,
-        partitions: new TracePartitions(client),
-        logger: silent,
-        traceRetentionDays: 30,
-        rollupRetentionDays: 90,
-        now: () => now,
-      });
-      expect(await maintenance.runOnce()).toEqual({
-        partitionsCreated: 9, // 3 tables x (15, 16, 17 June)
-        partitionsDropped: 3, // 3 tables x 10 May
-        rollupsDeleted: 1, // 16 March; 18 March is within 90 days
-        cacheEntriesDeleted: 0, // nothing expires before 1999
-      });
-      const parts = await client.query<{ relname: string }>(
-        `SELECT relname FROM pg_class WHERE relname ~ '^traces_1999' AND relkind = 'r' ORDER BY 1`,
-      );
-      expect(parts.rows.map((r) => r.relname)).toEqual([
-        'traces_19990615',
-        'traces_19990616',
-        'traces_19990617',
-      ]);
-      const left = await client.query(
-        `SELECT minute FROM obs.metrics_rollup_1m WHERE team_id = $1`,
-        [team],
-      );
-      expect(left.rows).toEqual([{ minute: new Date('1999-03-18T00:00:00Z') }]);
-
-      // Run again: nothing left to do.
-      expect(await maintenance.runOnce()).toEqual({
-        partitionsCreated: 0,
-        partitionsDropped: 0,
-        rollupsDeleted: 0,
-        cacheEntriesDeleted: 0,
-      });
-    } finally {
-      await client.query('ROLLBACK');
-      client.release();
-    }
-  });
+    },
+  );
 });

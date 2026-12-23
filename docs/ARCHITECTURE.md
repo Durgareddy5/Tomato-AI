@@ -734,9 +734,23 @@ session abc · "refund order 12345" · 8.1 s
 - Time windows: 15 min · 1 h · 24 h · 7 d. Every chart drills down to the matching traces, and every trace to its session waterfall.
 - **Pipeline health is shown too:** queue lag (`XINFO GROUPS` / `XPENDING`), traces/s, `traces_dropped`, and a "data delayed by N s" banner when the worker falls behind.
 
+#### The admin console (`apps/frontend/admin-ui`, Phase 11)
+
+React 19 + Vite, TanStack Query, Radix, Tailwind 4, recharts. Served under `/admin/`; in development Vite proxies `/api` to the control plane and `/v1` to the gateway, so the page, the API and its cookie share one origin.
+
+- **Pages:**
+  - Monitor: Overview (KPIs, traffic, latency, spend, models, routes, pipeline banner), Traces (filters in the URL, trace detail with waterfall, stages, attempts, guardrails and cache), Conversations, Providers (live breakers every 5 s, call health, catalog).
+  - Configure: Teams (keys shown once, budgets, routing, guardrails, cache rules, members), Prompts (versions, diff, promote or roll back with a reason), Evaluations (runs, datasets, a run's comparison with 95% intervals and every case's answer).
+  - Govern: Audit log, Pipeline (platform admins only).
+- **Scope in the URL:** `?team=&window=`, so every view, drill-down and shared link shows the same data. A member always has a team; a platform admin may choose "All teams".
+- **Roles drive the UI and the API alike:** a viewer sees no buttons that would be refused; the API refuses them anyway (§20).
+- **Usability:** ⌘K command palette (pages, teams, a request or trace id), searchable team switcher, light / dark / system theme, a sidebar that collapses on desktop and is a drawer on phones, tables that scroll inside their card, skeletons while loading, errors with retry, typed confirmation for destructive actions.
+- **Charts:** one axis, a legend for two or more series, a table view of every chart, categorical colours never reused for status.
+- **Eval run page:** configurations ranked as the server picks the best (accuracy, then fewer errors, then lower ₹); "within noise" marks a configuration whose interval overlaps the best one's. Promote opens with the run as the evidence. Eval calls are billed to the `platform-evals` team, so only a platform admin can open their traces; others see the request id.
+
 #### Analytics API (control plane, `modules/analytics`, `modules/traces`)
 
-Admin token on every route (per route, so unknown `/api/*` paths stay 404). JSON in snake_case. Every answer names its exact `window` (`from`, `to`), so a chart and its drill-down (`GET /api/traces?from=…&to=…`) show the same requests. Windows: `15m`, `1h` (default), `24h`, `7d`; `from` is floored to the minute (time series: to the bucket).
+Signed in on every route (§20; a team member must pass `team_id` of one of their teams) (per route, so unknown `/api/*` paths stay 404). JSON in snake_case. Every answer names its exact `window` (`from`, `to`), so a chart and its drill-down (`GET /api/traces?from=…&to=…`) show the same requests. Windows: `15m`, `1h` (default), `24h`, `7d`; `from` is floored to the minute (time series: to the bucket).
 
 | Endpoint | Source | Returns |
 |---|---|---|
@@ -1296,6 +1310,19 @@ Lets external AI agents interact with the platform through MCP tools.
 - The PII vault key is separate from the database (§8.2). The EC2 security group allows only 80/443, plus 22 from the operator's IP.
 - A dependency audit (`pnpm audit`) runs in CI.
 
+### 20.1 Admin console sign-in and roles (Phase 11, migration 013)
+
+- **Users** (`platform.users`): email + scrypt password hash; an unknown email costs the same scrypt work as a wrong password, and both get the same answer.
+- **Sessions** (`platform.user_sessions`): a random 256-bit token in an `HttpOnly`, `SameSite=Strict` cookie `tomato_admin` (`__Host-` prefixed and `Secure` on HTTPS); only its hash is stored. Lifetime `ADMIN_SESSION_TTL_HOURS` (default 12); sign-out deletes it at once.
+- **Sign-in limits:** `ADMIN_LOGIN_PER_MINUTE` per IP and per email (default 10).
+- **Roles** (`platform.team_members`): platform admin (every team), team owner/admin (manage their team), team viewer (read only). A role change applies on the next request.
+- **Platform admin only:** creating and suspending teams, setting budgets, the pipeline, the audit log across teams.
+- **Errors:** 401 not signed in; 403 `not_a_member`, `read_only_role`, `platform_admin_only`; a trace of another team is a 404, so a request id reveals nothing.
+- **CSRF:** a cookie-authenticated request that changes state must be JSON (415 otherwise), which a cross-site form cannot send; with `SameSite=Strict` this closes CSRF.
+- **Scripts:** `ADMIN_TOKEN` (Bearer) still works and acts as a platform admin, audited as `admin_token`. A wrong token is a 401 even next to a valid cookie.
+- **Endpoints added:** `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `GET /api/audit`, `GET|PUT|DELETE /api/teams/:id/budgets[/:period]`, `GET /api/teams/:id/members`, `GET /api/models`, `GET /api/providers/live`.
+- **Test logins** (`pnpm db:seed:console`, password `CONSOLE_DEMO_PASSWORD`, default `tomato-demo`): `admin@tomato.demo` (platform admin), `owner@checkout.tomato.demo`, `viewer@checkout.tomato.demo`.
+
 ---
 
 ## 21. Testing and CI
@@ -1353,8 +1380,7 @@ Lets external AI agents interact with the platform through MCP tools.
   - A trace that arrives exactly while another worker, whose clock is a little ahead, drops its 30-day-old partition is dead-lettered instead of dropped. Harmless: it was at the edge of retention anyway.
   - Rollup minutes are by arrival time, so a long request counts in the minute it arrived, not the one it finished in.
 - **Prompt registry:**
-  - Not built yet: traffic split on a label (canary / A/B), the optional promotion gate (§11.1 design: an eval run at least as accurate as production), the render API for teams that fetch the text themselves, and a diff view (the API returns both versions; the diff belongs in the admin UI, Phase 11).
-  - The admin API uses the admin token for every team; per-team roles arrive with the admin UI (Phase 11).
+  - Not built yet: traffic split on a label (canary / A/B), the optional promotion gate (§11.1 design: an eval run at least as accurate as production), the render API for teams that fetch the text themselves, (the diff view is in the admin console, §10.6).
   - A version's `config` fills only fields the request left unset, so a client that always sends `temperature` never gets the version's. That is the rule on purpose (the caller wins), but it means a config change does not reach such clients.
 - **Evals:**
   - Deterministic scorers only: `llm_judge` (free-text quality) and CSV import are future work. A small dataset cannot separate close configurations: that is what `within_noise` reports, not a defect of the run.
@@ -1364,9 +1390,14 @@ Lets external AI agents interact with the platform through MCP tools.
   - Rate-limit pacing is per runner (`EVAL_CONCURRENCY` plus 429 backoff). Several runners on one free-tier key share the provider's quota and back off more often.
   - Admin JSON bodies are limited to 256 kB (`express.json`), which bounds one dataset import to roughly 500 small cases.
 - **Analytics API:**
-  - Admin token only, like the rest of the admin API; per-team roles arrive with the admin UI (Phase 11).
   - Built for this platform's scale: a `7d` metrics query sums up to 10,080 minute rows per group, and provider health reads the raw attempt rows. At much larger volume, hourly rollups or ClickHouse (§10.3) take over; the API shape stays.
   - Looking up a trace by request id alone probes each daily partition's primary key (about 31 index lookups).
+- **Admin console:**
+  - No invitation or user-management screen: users and memberships come from the seed script or SQL; the Members tab is read-only.
+  - The sign-in limiter is in memory, per control-plane process.
+  - Breaker history is not kept (`provider_health_events` is not written yet): Providers shows the live state only.
+  - The routing editor edits primary and fallback entries; shadow entries are set through the API.
+  - Partition maintenance (`obs.ensure_day_partitions`, `obs.drop_partitions_before`, once a day) locks a parent table while dashboard queries read it; on a rare lock-order cycle Postgres aborts one side (40P01): either the maintenance round, which retries next round, or one dashboard request (a 500). Fix: take the three parent locks with `NOWAIT` and retry, as the tests do (`lockTraceTables`).
 - **Client retries:** the gateway does not implement `Idempotency-Key` yet (§6.10 design, §13.7 key). A client whose SDK retries a timed-out call can cause a second provider call, charged twice. The refund agent limits the SDK to one retry, and its state-changing tools are idempotent per order, so a repeated call cannot move money twice.
 - **Refund agent:**
   - The `agent_actions` audit row is written after the tool's own transaction, not inside it: a crash between the two leaves the refund without its audit row (the refund row, its ticket and the gateway trace still record it).

@@ -1,0 +1,240 @@
+@import 'tailwindcss';
+
+/* Dark mode is a class on <html> (set before first paint in index.html). */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/*
+ * Design tokens. Components use the semantic names only (bg-surface,
+ * text-muted…), never raw palette values, so both themes change in one place.
+ * Light and dark are each chosen, not computed from each other.
+ */
+:root {
+  --background: #f7f7f8;
+  --surface: #ffffff;
+  --surface-2: #f4f4f5;
+  --surface-hover: #f4f4f5;
+  --foreground: #18181b;
+  --muted: #71717a;
+  --subtle: #a1a1aa;
+  --border: #e4e4e7;
+  --border-strong: #d4d4d8;
+  --ring: #e5484d;
+
+  --primary: #e5484d;
+  --primary-hover: #d13b40;
+  --primary-foreground: #ffffff;
+  --primary-soft: #fff1f1;
+  --primary-soft-foreground: #b02a30;
+
+  --success: #16a34a;
+  --success-soft: #ecfdf3;
+  --success-foreground: #15803d;
+  --warning: #d97706;
+  --warning-soft: #fffbeb;
+  --warning-foreground: #b45309;
+  --danger: #dc2626;
+  --danger-soft: #fef2f2;
+  --danger-foreground: #b91c1c;
+  --info: #2563eb;
+  --info-soft: #eff6ff;
+  --info-foreground: #1d4ed8;
+
+  /* Charts: the validated categorical palette (dataviz reference, light). */
+  --chart-1: #257de0;
+  --chart-2: #f47230;
+  --chart-3: #00b894;
+  --chart-4: #f2a600;
+  --chart-5: #ee7fac;
+  --chart-6: #008a17;
+  --chart-7: #6a4ce2;
+  --chart-8: #ec4647;
+  /* Status (never reused as a series colour). */
+  --status-good: #0aac23;
+  --status-warning: #fbb315;
+  --status-serious: #f18a59;
+  --status-critical: #dc3c3d;
+  --chart-grid: #e7e7e7;
+  --chart-axis: #c2c2c2;
+
+  --shadow-color: 24 24 27;
+}
+
+.dark {
+  --background: #09090b;
+  --surface: #18181b;
+  --surface-2: #1f1f23;
+  --surface-hover: #232327;
+  --foreground: #f4f4f5;
+  --muted: #a1a1aa;
+  --subtle: #71717a;
+  --border: #2a2a2f;
+  --border-strong: #3f3f46;
+  --ring: #f2555a;
+
+  --primary: #f2555a;
+  --primary-hover: #ff6a6e;
+  --primary-foreground: #ffffff;
+  --primary-soft: #2b1214;
+  --primary-soft-foreground: #ff9a9d;
+
+  --success: #22c55e;
+  --success-soft: #0f2418;
+  --success-foreground: #4ade80;
+  --warning: #f59e0b;
+  --warning-soft: #2a1d08;
+  --warning-foreground: #fbbf24;
+  --danger: #ef4444;
+  --danger-soft: #2a1011;
+  --danger-foreground: #f87171;
+  --info: #3b82f6;
+  --info-soft: #0f1a33;
+  --info-foreground: #60a5fa;
+
+  /* Dark steps of the same hues, validated on #18181b. */
+  --chart-1: #338ced;
+  --chart-2: #e76624;
+  --chart-3: #00a888;
+  --chart-4: #d28e05;
+  --chart-5: #e24d8b;
+  --chart-6: #0aac23;
+  --chart-7: #9887ef;
+  --chart-8: #eb6263;
+  --chart-grid: #303030;
+  --chart-axis: #474747;
+
+  --shadow-color: 0 0 0;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-surface-hover: var(--surface-hover);
+  --color-foreground: var(--foreground);
+  --color-muted: var(--muted);
+  --color-subtle: var(--subtle);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-ring: var(--ring);
+  --color-primary: var(--primary);
+  --color-primary-hover: var(--primary-hover);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary-soft: var(--primary-soft);
+  --color-primary-soft-foreground: var(--primary-soft-foreground);
+  --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
+  --color-success-foreground: var(--success-foreground);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --color-warning-foreground: var(--warning-foreground);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --color-danger-foreground: var(--danger-foreground);
+  --color-info: var(--info);
+  --color-info-soft: var(--info-soft);
+  --color-info-foreground: var(--info-foreground);
+  --font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    background: var(--background);
+    color: var(--foreground);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-feature-settings: 'cv11', 'ss01';
+  }
+  * {
+    border-color: var(--border);
+  }
+  ::selection {
+    background: color-mix(in oklab, var(--primary) 25%, transparent);
+  }
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+}
+
+@layer utilities {
+  .shadow-card {
+    box-shadow:
+      0 1px 2px rgb(var(--shadow-color) / 0.04),
+      0 1px 1px rgb(var(--shadow-color) / 0.03);
+  }
+  .shadow-pop {
+    box-shadow:
+      0 12px 32px -8px rgb(var(--shadow-color) / 0.18),
+      0 4px 8px -4px rgb(var(--shadow-color) / 0.08);
+  }
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+  .scrollbar-thin {
+    scrollbar-width: thin;
+  }
+}
+
+/* Respect users who ask for less motion. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Radix popovers and dialogs: a short, calm entrance. */
+@keyframes tomato-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes tomato-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes tomato-drawer {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: none;
+  }
+}
+@keyframes tomato-sheet {
+  from {
+    transform: translateX(100%);
+  }
+  to {
+    transform: none;
+  }
+}
+.animate-in {
+  animation: tomato-in 140ms ease-out;
+}
+.animate-fade {
+  animation: tomato-fade 140ms ease-out;
+}
+.animate-drawer {
+  animation: tomato-drawer 180ms ease-out;
+}
+.animate-sheet {
+  animation: tomato-sheet 200ms ease-out;
+}

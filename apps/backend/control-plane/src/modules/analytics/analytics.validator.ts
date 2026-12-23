@@ -67,3 +67,18 @@ export const tracesQuery = z
 
 /** Our request ids (req_…) and anything a test or a future id format may use: no SQL meaning. */
 export const requestIdParam = z.object({ requestId: z.string().regex(/^[\w.:-]{1,128}$/) });
+
+/** GET /api/sessions: agent conversations (requests grouped by session id). */
+export const sessionsQuery = z
+  .object({
+    window: z.enum(WINDOW_NAMES).default('24h'),
+    team_id: z.uuid().optional(),
+    route: name.optional(),
+    limit: z.coerce.number().int().min(1).max(100).default(25),
+    cursor: z.string().min(1).max(512).optional(),
+  })
+  .strict();
+
+/** GET /api/sessions/:sessionId?team_id=: a session id is unique only within its team. */
+export const sessionQuery = z.object({ team_id: z.uuid() }).strict();
+export const sessionIdParam = z.object({ sessionId: z.string().min(1).max(128) });

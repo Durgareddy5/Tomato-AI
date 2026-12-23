@@ -198,10 +198,12 @@ describe('detectPii', () => {
       'ABCPE'.repeat(50_000),
     ];
     for (const text of hostile) {
-      const started = performance.now();
+      // CPU time, not wall-clock, so a busy machine running the suite in parallel
+      // cannot fail it. A quadratic scan of 200k characters would take minutes.
+      const started = process.cpuUsage();
       detectPii(text);
-      // A quadratic scan of 200k characters would take minutes.
-      expect(performance.now() - started).toBeLessThan(2_000);
+      const used = process.cpuUsage(started);
+      expect((used.user + used.system) / 1_000).toBeLessThan(2_000);
     }
   });
 });

@@ -10,3 +10,11 @@ export interface Budget {
   limitTokens: string | null;
   warnPct: number;
 }
+
+/** Spent in the current IST period, from the ledger. Decimal and integer strings: exact. */
+export interface BudgetUsage {
+  dailyInr: string;
+  dailyTokens: string;
+  monthlyInr: string;
+  monthlyTokens: string;
+}

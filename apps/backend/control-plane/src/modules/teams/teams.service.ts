@@ -4,6 +4,7 @@ import { writeAudit } from '../../common/audit/audit.repository';
 import type { ConfigPublisher } from '../../common/events/config-publisher';
 import type { ApiKeysService, IssuedKey } from '../api-keys/api-keys.service';
 import { apiKeysRepository } from '../api-keys/api-keys.repository';
+import { authRepository } from '../auth/auth.repository';
 import { budgetsRepository } from '../budgets/budgets.repository';
 import { cachePolicyRepository, type CacheSettings } from '../policies/cache-policy.repository';
 import { policiesRepository, type GuardrailSettings } from '../policies/policies.repository';
@@ -120,6 +121,14 @@ export class TeamsService {
       policiesRepository.listBlockedTopics(this.pool, id),
     ]);
     return { team, keys, budgets, blockedTopics };
+  }
+
+  /** The team's members and their roles (managed by the seed: no invitation flow yet, §22). */
+  async members(id: string) {
+    if (!(await teamsRepository.findById(this.pool, id))) {
+      throw Errors.notFound('Team not found.', 'team_not_found');
+    }
+    return authRepository.members(this.pool, id);
   }
 
   /** A team's guardrail policy (§8): PII mode and TTL, previews, blocked topics. */
