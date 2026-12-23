@@ -3,6 +3,7 @@ import js from '@eslint/js';
 import tseslint from 'typescript-eslint';
 import prettier from 'eslint-config-prettier';
 import globals from 'globals';
+import reactHooks from 'eslint-plugin-react-hooks';
 
 export default tseslint.config(
   { ignores: ['**/node_modules/**', '**/dist/**', '**/coverage/**'] },
@@ -21,6 +22,12 @@ export default tseslint.config(
       'no-console': 'warn',
       eqeqeq: ['error', 'always'],
     },
+  },
+  {
+    // Browser apps: browser globals, and the rules of hooks.
+    files: ['apps/frontend/**/*.{ts,tsx}'],
+    ...reactHooks.configs.flat.recommended,
+    languageOptions: { globals: { ...globals.browser } },
   },
   {
     // CLI scripts may print to the console

@@ -108,7 +108,7 @@ const ROLLUP_UPSERT = (() => {
  */
 const MAX_PARAMS = 60_000;
 
-async function insertRows<R extends object = object>(
+export async function insertRows<R extends object = object>(
   db: Queryable,
   head: string,
   rows: readonly unknown[][],

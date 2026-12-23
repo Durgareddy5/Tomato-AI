@@ -15,6 +15,7 @@ export * from './billing/budget-keys';
 export * from './traces/trace-events';
 export * from './traces/latency-histogram';
 export * from './traces/trace-context';
+export * from './traces/span-events';
 export * from './guardrails/guardrail-policy';
 export * from './cache/cache-policy';
 export * from './prompts/prompt-template';

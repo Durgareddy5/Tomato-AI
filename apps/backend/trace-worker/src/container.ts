@@ -1,9 +1,10 @@
-import { TRACE_STREAM, USAGE_STREAM } from '@tomato/core';
+import { SPAN_STREAM, TRACE_STREAM, USAGE_STREAM } from '@tomato/core';
 import { createPgPool, createRedis, withTransaction } from '@tomato/db';
 import type { Logger } from '@tomato/observability';
 import type { TraceWorkerEnv } from './config/env';
 import { LedgerConsumer } from './modules/ledger/ledger-consumer';
 import { Reconciler } from './modules/reconcile/reconciler';
+import { SpanConsumer } from './modules/spans/span-consumer';
 import { TraceConsumer } from './modules/traces/trace-consumer';
 import { TraceMaintenance } from './modules/traces/trace-maintenance';
 import { TracePartitions } from './modules/traces/trace-partitions';
@@ -54,6 +55,26 @@ export function createContainer(env: TraceWorkerEnv, logger: Logger) {
     claimIdleMs: env.TRACE_CLAIM_IDLE_MS,
     retentionDays: env.TRACE_RETENTION_DAYS,
   });
+  // Application spans (§12.5): their own stream and blocking connection,
+  // into the traces' daily partitions, with the traces' batch settings.
+  const spanBlockingRedis = createRedis({
+    url: env.REDIS_URL,
+    name: 'trace-worker-spans',
+    logger,
+  });
+  const spans = new SpanConsumer({
+    redis,
+    blockingRedis: spanBlockingRedis,
+    runInTransaction: (fn) => withTransaction(pg, fn),
+    partitions,
+    logger,
+    stream: SPAN_STREAM,
+    consumer: env.WORKER_CONSUMER_NAME,
+    batchSize: env.TRACE_BATCH_SIZE,
+    blockMs: env.TRACE_BLOCK_MS,
+    claimIdleMs: env.TRACE_CLAIM_IDLE_MS,
+    retentionDays: env.TRACE_RETENTION_DAYS,
+  });
   const traceMaintenance = new TraceMaintenance({
     db: pg,
     partitions,
@@ -68,6 +89,7 @@ export function createContainer(env: TraceWorkerEnv, logger: Logger) {
     ledger,
     reconciler,
     traces,
+    spans,
     traceMaintenance,
     async close() {
       await Promise.allSettled([
@@ -75,6 +97,7 @@ export function createContainer(env: TraceWorkerEnv, logger: Logger) {
         redis.quit(),
         blockingRedis.quit(),
         traceBlockingRedis.quit(),
+        spanBlockingRedis.quit(),
       ]);
     },
   };

@@ -13,11 +13,11 @@
  */
 import { createPgPool, createRedis } from '@tomato/db';
 import { createLogger } from '@tomato/observability';
-import { readFile, writeFile } from 'node:fs/promises';
 import { ConfigPublisher } from '../apps/backend/control-plane/src/common/events/config-publisher';
 import { ApiKeysService } from '../apps/backend/control-plane/src/modules/api-keys/api-keys.service';
 import { teamsRepository } from '../apps/backend/control-plane/src/modules/teams/teams.repository';
 import { TeamsService } from '../apps/backend/control-plane/src/modules/teams/teams.service';
+import { setEnvVar } from './lib/env-file';
 
 const TEAM = 'platform-evals';
 const ACTOR = 'script:eval-team';
@@ -53,18 +53,12 @@ try {
   }
 
   // Into .env before the old keys go: a failed write leaves the old key working.
-  let env = '';
-  try {
-    env = await readFile(ENV_FILE, 'utf8');
-  } catch {
-    // no .env yet: create it
-  }
-  const line = `${ENV_VAR}=${issued.rawKey}`;
-  const pattern = new RegExp(`^${ENV_VAR}=.*$`, 'm');
-  env = pattern.test(env)
-    ? env.replace(pattern, line)
-    : `${env}${env === '' || env.endsWith('\n') ? '' : '\n'}# The platform-evals team's key (pnpm eval:team)\n${line}\n`;
-  await writeFile(ENV_FILE, env, { mode: 0o600 });
+  await setEnvVar(
+    ENV_FILE,
+    ENV_VAR,
+    issued.rawKey,
+    "The platform-evals team's key (pnpm eval:team)",
+  );
 
   for (const id of older) await apiKeys.revoke(id, ACTOR);
 
