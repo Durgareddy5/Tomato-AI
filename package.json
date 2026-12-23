@@ -34,6 +34,7 @@
     "dev:trace-worker": "pnpm --filter @tomato/trace-worker dev",
     "dev:eval-runner": "pnpm --filter @tomato/eval-runner dev",
     "dev:refund-agent": "pnpm --filter @tomato/refund-agent dev",
+    "dev:mcp-server": "pnpm --filter @tomato/mcp-server dev",
     "dev:admin-ui": "pnpm --filter @tomato/admin-ui dev"
   },
   "devDependencies": {

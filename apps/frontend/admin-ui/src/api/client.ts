@@ -67,7 +67,8 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   }
   if (!res.ok) {
     const err = (json as { error?: { message?: string; code?: string; param?: string } })?.error;
-    if (res.status === 401 && !path.startsWith('/auth/login')) onUnauthorized();
+    // The /auth/* calls answer for themselves (useMe reads a 401 as "signed out").
+    if (res.status === 401 && !path.startsWith('/auth/')) onUnauthorized();
     throw new ApiError(
       res.status,
       err?.message ?? `Request failed (${res.status}).`,

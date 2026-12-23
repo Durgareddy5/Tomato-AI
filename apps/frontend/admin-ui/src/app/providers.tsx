@@ -37,7 +37,9 @@ export function Providers({ children }: { children: ReactNode }) {
   // drop every cached answer and show the sign-in page.
   useEffect(() => {
     setUnauthorizedHandler(() => {
-      if (client.getQueryData(ME_KEY) === null) return;
+      // Only when someone was signed in: clearing the cache while the first
+      // session check is still loading would leave that check pending forever.
+      if (!client.getQueryData(ME_KEY)) return;
       client.clear();
       client.setQueryData(ME_KEY, null);
     });

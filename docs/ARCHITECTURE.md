@@ -28,7 +28,7 @@ Services are split **by workload**, not by entity. A problem in an eval job or i
 | Async | `apps/backend/trace-worker` | Redis Stream → Postgres traces | Trace volume (consumer group) |
 | Async | `apps/backend/eval-runner` | Prompt-version × model comparison jobs | Number of jobs |
 | Client | `apps/backend/refund-agent` | Reference agent; talks to LLMs **only** through the gateway | n/a |
-| Bonus | `apps/backend/mcp-server` | Natural-language questions about platform data | n/a |
+| Bonus | `apps/backend/mcp-server` | MCP tools for AI assistants, through the control-plane API (§18) | n/a |
 | UI | `apps/frontend/admin-ui` | Admin console and dashboard (static files served by Caddy) | n/a |
 | UI | `apps/frontend/refund-chat` | Chat UI for the refund agent (static files served by Caddy) | n/a |
 
@@ -102,7 +102,7 @@ eval-runner ──► gateway (evals are traced and costed like real traffic)
 | Gateway integration | `openai` SDK → gateway; registry prompt `refund-agent@production`; `X-Tomato-Route`, `X-Tomato-Session-Id`, `traceparent` | §12.1, §10.2 |
 | Chat UI | `apps/frontend/refund-chat` (React, Vite; `/api` proxied to the agent in development) | §12.5 |
 
-**Also:** MCP server (`apps/backend/mcp-server`, bonus) · G2 load test (`loadtest/`, mock provider) · provider smoke test (`scripts/smoke-providers.ts`).
+**Also:** MCP server (`apps/backend/mcp-server`, bonus, §18) · G2 load test (`scripts/load-test.ts`, §17) · provider smoke test (`scripts/smoke-providers.ts`).
 
 ---
 
@@ -983,7 +983,7 @@ Each service connects as its own database role with the minimum permissions it n
 | Schema | Owner (writes) | Others |
 |---|---|---|
 | `platform` | control-plane | gateway: **read-only** on configuration, read and write `semantic_cache`, insert-only on `usage_ledger`, insert/update on `usage_reservations` (the `ledger_direct` fallback, which writes exactly what the ledger writer would); eval-runner: read and write eval tables; trace-worker (ledger writer): insert-only on `usage_ledger`, insert/update on `usage_reservations`, insert on `provider_health_events` |
-| `obs` | trace-worker | control-plane and mcp-server: read |
+| `obs` | trace-worker | control-plane: read (the mcp-server has no database access, §18) |
 | `refund` | refund-agent | **no other service**, because it stands in for a separate business application |
 
 ### 13.3 `platform`: tenancy, access, policy, accounting, prompts
@@ -1297,23 +1297,49 @@ On EC2, t3 instances are burstable and can be CPU-throttled under sustained load
 
 ## 18. MCP server (bonus)
 
-Lets external AI agents interact with the platform through MCP tools.
+Lets an AI assistant (Claude Desktop, Claude Code, any MCP client) answer questions about the platform and, with the person's confirmation, act on it.
 
-- **Implementation:** `apps/backend/mcp-server` using the official MCP TypeScript SDK.
-- **Transports:** stdio (local clients such as Claude Desktop) and Streamable HTTP (remote agents).
-- **Auth:** admin token, or a team token. A team token only sees its own team's data.
-- **Every tool calls the control-plane API**, never the database directly, so the same authorization and audit apply.
+- **Implementation:** `apps/backend/mcp-server`, the official MCP TypeScript SDK (`@modelcontextprotocol/sdk`). `tools.ts` holds the tools, `mcp.ts` builds the server and the HTTP handler, `control-plane-client.ts` is its only way into the platform.
+- **No database, no Redis.** Every tool is a call to the control-plane API, so the same roles, validation and audit apply as in the console. An assistant can never see or do more than the identity it runs as.
+- **Identity** (one per process):
+  - `MCP_USER_EMAIL` + `MCP_USER_PASSWORD`: signs in as that console user (`POST /api/auth/login`, session cookie, signs in again once if the session expires). The assistant then has exactly that person's roles (§20.1): a team member sees only their teams, a viewer can change nothing. **The recommended setting.**
+  - otherwise `ADMIN_TOKEN`: the platform admin, for local use.
+- **Transports:**
+  - **stdio** (default, `MCP_TRANSPORT=stdio`): the client starts the process. Logs go to stderr, because stdout carries the protocol.
+  - **Streamable HTTP** (`MCP_TRANSPORT=http`): `POST /mcp` on `MCP_HTTP_HOST:MCP_HTTP_PORT` (default `127.0.0.1:8083`), stateless (a new server and transport per request, so any replica can answer). Every request needs `Authorization: Bearer <MCP_HTTP_TOKEN>`, compared in constant time; GET and DELETE answer 405 (no sessions); bodies are capped at 1 MiB. `GET /health` for probes.
+- **Answers** are JSON with only the fields a question needs. Keys appear only by their public prefix, as in the API. A control-plane refusal becomes a tool error the assistant can explain ("Not allowed for this identity (forbidden): …"), never a crash. Arguments are validated (zod) before any call.
+- **Teams** are given by name or id, resolved among the teams the identity can see; an unknown name lists the visible ones.
+- **Writes need two calls.** `run_eval` and `promote_prompt` without `confirm: true` only check and preview: the number of calls an eval run will make, or the label change from → to and whether it is a promotion, a rollback or a new label. The server's instructions tell the assistant to show the preview and to call again with `confirm: true` only after the person agrees. The control plane records the change with its reason in the label history and the audit log, with the identity as actor.
 
 | Tool | Kind | Example question |
 |---|---|---|
-| `top_spending_teams(period)` | Read | "Which team spent the most yesterday?" |
-| `team_usage(team, period)` | Read | "How much has refund-management used this month?" |
-| `provider_health()` | Read | "Is any provider degraded?" (breaker state, p95, error rate) |
-| `search_traces(filters)` · `get_trace(id)` | Read | "Show failed requests from the last hour" |
-| `compare_eval_runs(run_ids)` | Read | "Is v2 better than v1?" |
-| `get_prompt(name, label)` | Read | "What's live for refund-assistant?" |
-| `run_eval(dataset, versions, models)` | Write (admin, confirmation required) | "Evaluate v3 against v2" |
-| `promote_prompt(name, version, reason)` | Write (admin, confirmation required, audited) | "Promote v3 to production" |
+| `list_teams()` | Read | "Which teams are there?" |
+| `top_spending_teams(window, limit)` | Read (platform admin) | "Which team spent the most this week?" (ledger ₹; shadow traffic is the platform account) |
+| `team_usage(team, window)` | Read | "How is refund-agent doing today, and against its budget?" |
+| `provider_health(window, team?)` | Read | "Is any provider degraded?" (breaker state now, real error rate and latency) |
+| `search_traces(team?, window, status, provider, model, route, min_latency_ms, limit)` | Read | "Show failed requests from the last hour" |
+| `get_trace(request_id)` | Read | "Why did this request fall back?" (attempts, routing, the same trace's requests and agent steps) |
+| `get_prompt(team, name, label?, version?)` | Read | "What's live for refund-agent?" |
+| `list_eval_runs(team, limit)` · `compare_eval_runs(team, run_ids)` | Read | "Is v2 better than v1, or within noise?" |
+| `run_eval(team, prompt, versions, models, dataset, dataset_version?, confirm)` | Write (owner or platform admin, two calls) | "Evaluate v3 against v2" |
+| `promote_prompt(team, prompt, label, version, reason, eval_run_id?, confirm)` | Write (owner or platform admin, two calls, audited) | "Roll production back to v2" |
+
+**Connect it.** Claude Code: `claude mcp add tomato -- pnpm --silent --dir <repo>/apps/backend/mcp-server start`. Claude Desktop, in `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "tomato": {
+      "command": "pnpm",
+      "args": ["--silent", "--dir", "<repo>/apps/backend/mcp-server", "start"]
+    }
+  }
+}
+```
+
+The server reads the repository's `.env` (the identity and `CONTROL_PLANE_URL`). `--silent` matters: without it pnpm prints its banner on stdout, which breaks the protocol. Over HTTP: `MCP_TRANSPORT=http pnpm dev:mcp-server`, then point the client at `http://127.0.0.1:8083/mcp` with the bearer token.
+
+**Tests:** `mcp.test.ts` drives the real server through an in-memory MCP client (the tool list and annotations; preview and confirm of both writes; refusals; argument validation; HTTP auth, 405, bad JSON) and `control-plane-client.test.ts` covers sign-in, the cookie, signing in again after a 401, and errors.
 
 ---
 
@@ -1438,6 +1464,11 @@ Lets external AI agents interact with the platform through MCP tools.
   - A turn that outlives its claim (`busy_until` = turn timeout + 30 s, and the turn is aborted at its timeout) could release a newer turn's claim; this needs a stalled process for over 30 s past the abort.
   - Free-tier models still make poor choices sometimes (on a greeting, a model looked up an order id from the prompt's example: fixed in prompt v3, §12.1). The tools and the grounding check make such mistakes harmless, never correct.
   - Demo sign-in only: no sign-up, password reset or MFA; the chat API is meant to sit behind Caddy on HTTPS (the `Secure` cookie).
+- **MCP server:**
+  - One identity per process: everyone using one MCP server acts as that identity. For several people, each runs their own (stdio) with their own console user.
+  - The audit log names the identity, not that the change came through MCP.
+  - The HTTP transport's bearer token is one shared secret, with no per-client tokens or OAuth; it binds to `127.0.0.1` by default and is meant to sit behind Caddy on HTTPS.
+  - Stateless HTTP: no server-to-client notifications (progress of a running eval is read with `list_eval_runs`).
 
 ---
 
