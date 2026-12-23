@@ -22,6 +22,7 @@
     "db:seed:evals": "tsx --env-file-if-exists=.env scripts/seed-evals.ts",
     "db:seed:refund": "tsx --env-file-if-exists=.env scripts/seed-refund-demo.ts",
     "db:seed:console": "tsx --env-file-if-exists=.env scripts/seed-console-users.ts",
+    "db:roles": "tsx --env-file-if-exists=.env scripts/db-roles.ts",
     "smoke:providers": "tsx --env-file-if-exists=.env scripts/smoke-providers.ts",
     "dev:key": "tsx --env-file-if-exists=.env scripts/create-dev-key.ts",
     "eval:team": "tsx --env-file-if-exists=.env scripts/create-eval-team.ts",

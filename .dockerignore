@@ -1,0 +1,15 @@
+# Never in an image: secrets, local dependencies and build output.
+.env
+.env.*
+!.env.example
+**/node_modules
+**/dist
+*.tsbuildinfo
+.git
+coverage
+loadtest/results
+*.log
+logs
+.DS_Store
+.idea
+.vscode

@@ -1,0 +1,188 @@
+# The deployment (docs/ARCHITECTURE.md §15): one server, everything in Docker.
+# Use it through scripts/prod.sh (it passes the env file and the project name):
+#   ./scripts/deploy.sh            first deploy and every update
+#   ./scripts/prod.sh ps           status;  ./scripts/prod.sh logs -f gateway
+#
+# Only Caddy is reachable from outside (80/443). Settings and secrets come
+# from the repository's .env (template: infra/.env.prod.example).
+name: tomato-prod
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: 10m, max-file: '3' } # at most 30 MB of logs per container
+
+# The backend image: every service runs from it with its own command.
+# Only the gateway declares the build, so the image is built once (scripts/deploy.sh).
+x-app: &app
+  image: tomato-app:latest
+  pull_policy: never # built here, never pulled
+  init: true # forwards SIGTERM (graceful shutdown) and reaps child processes
+  restart: unless-stopped
+  env_file: ${TOMATO_ENV_FILE:-../.env}
+  logging: *logging
+  depends_on:
+    postgres: { condition: service_healthy }
+    redis: { condition: service_healthy }
+
+# The owner role. The refund agent uses its own (below).
+x-stores: &stores
+  DATABASE_URL: postgres://tomato:${POSTGRES_PASSWORD:?set in .env}@postgres:5432/tomato
+  REDIS_URL: redis://redis:6379
+  # Through Docker's DNS name `gateway`: every replica, in turn.
+  GATEWAY_URL: http://gateway:8080
+
+# `node -e` instead of curl: the slim image has no curl.
+x-ready: &ready
+  interval: 10s
+  timeout: 5s
+  retries: 6
+  start_period: 30s
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: tomato
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      POSTGRES_DB: tomato
+    volumes: [postgres-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U tomato -d tomato']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    deploy: { resources: { limits: { memory: 768m } } }
+    logging: *logging
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # AOF: budget counters and streams survive a restart. noeviction: when
+    # full, writes fail (and budgets fail closed) rather than silently
+    # dropping a counter.
+    command:
+      [
+        'redis-server',
+        '--appendonly',
+        'yes',
+        '--maxmemory',
+        '256mb',
+        '--maxmemory-policy',
+        'noeviction',
+      ]
+    volumes: [redis-data:/data]
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    deploy: { resources: { limits: { memory: 320m } } }
+    logging: *logging
+
+  gateway:
+    <<: *app
+    build: { context: .., target: app }
+    command: ['node', '--import', 'tsx', 'apps/backend/gateway/src/server.ts']
+    environment:
+      <<: *stores
+      PORT: '8080'
+    healthcheck:
+      <<: *ready
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:8080/ready').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+    # Two replicas behind Caddy (and GATEWAY_REPLICAS=2 in .env).
+    deploy: { replicas: 2, resources: { limits: { memory: 448m } } }
+
+  control-plane:
+    <<: *app
+    command: ['node', '--import', 'tsx', 'apps/backend/control-plane/src/server.ts']
+    environment:
+      <<: *stores
+      CONTROL_PLANE_PORT: '8081'
+    healthcheck:
+      <<: *ready
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:8081/ready').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+    deploy: { resources: { limits: { memory: 448m } } }
+
+  trace-worker:
+    <<: *app
+    command: ['node', '--import', 'tsx', 'apps/backend/trace-worker/src/worker.ts']
+    environment:
+      <<: *stores
+    deploy: { resources: { limits: { memory: 320m } } }
+
+  eval-runner:
+    <<: *app
+    command: ['node', '--import', 'tsx', 'apps/backend/eval-runner/src/runner.ts']
+    environment:
+      <<: *stores
+    deploy: { resources: { limits: { memory: 320m } } }
+
+  refund-agent:
+    <<: *app
+    command: ['node', '--import', 'tsx', 'apps/backend/refund-agent/src/server.ts']
+    environment:
+      <<: *stores
+      # Its own role: the refund schema only (pnpm db:roles, §13.2).
+      DATABASE_URL: postgres://tomato_refund:${REFUND_DB_PASSWORD:?set in .env}@postgres:5432/tomato
+      REFUND_AGENT_PORT: '8082'
+    healthcheck:
+      <<: *ready
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:8082/ready').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+    deploy: { resources: { limits: { memory: 384m } } }
+
+  caddy:
+    image: tomato-caddy:latest
+    pull_policy: never
+    build: { context: .., target: caddy }
+    restart: unless-stopped
+    ports:
+      - '${HTTP_PORT:-80}:80'
+      - '${HTTPS_PORT:-443}:443'
+      - '${HTTPS_PORT:-443}:443/udp' # HTTP/3
+    environment:
+      TOMATO_HOST: ${TOMATO_HOST:?set in .env}
+      CHAT_HOST: ${CHAT_HOST:?set in .env}
+    volumes:
+      - caddy-data:/data # certificates: kept, so a restart never asks Let's Encrypt again
+      - caddy-config:/config
+    depends_on: [gateway, control-plane, refund-agent]
+    deploy: { resources: { limits: { memory: 128m } } }
+    logging: *logging
+
+  # One-off setup commands (migrations, seeds, service keys), run by
+  # scripts/deploy.sh: ./scripts/prod.sh run --rm tools pnpm db:migrate
+  # Root, and the .env mounted: the key scripts write their key into it.
+  tools:
+    <<: *app
+    profiles: [tools]
+    restart: 'no'
+    user: root
+    environment:
+      <<: *stores
+    volumes:
+      - ${TOMATO_ENV_FILE:-../.env}:/app/.env
+
+volumes:
+  postgres-data:
+  redis-data:
+  caddy-data:
+  caddy-config:

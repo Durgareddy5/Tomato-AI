@@ -6,18 +6,7 @@
     <meta name="description" content="Tomato AI Platform admin console" />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <title>Tomato Console</title>
-    <script>
-      // The theme before the first paint, so a dark-mode user never sees a white flash.
-      (function () {
-        try {
-          var t = localStorage.getItem('tomato-console-theme');
-          var dark =
-            t === 'dark' || (t !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
-          document.documentElement.classList.toggle('dark', dark);
-          document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
-        } catch (e) {}
-      })();
-    </script>
+    <script src="/theme-init.js"></script>
   </head>
   <body>
     <div id="root"></div>

@@ -30,6 +30,11 @@ export default tseslint.config(
     languageOptions: { globals: { ...globals.browser } },
   },
   {
+    // Plain scripts a frontend serves as-is (public/): browser globals.
+    files: ['apps/frontend/*/public/**/*.js'],
+    languageOptions: { globals: { ...globals.browser } },
+  },
+  {
     // CLI scripts may print to the console
     files: ['**/cli/**', 'scripts/**'],
     rules: { 'no-console': 'off' },

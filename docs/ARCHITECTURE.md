@@ -33,10 +33,11 @@ Services are split **by workload**, not by entity. A problem in an eval job or i
 | UI | `apps/frontend/refund-chat` | Chat UI for the refund agent (static files served by Caddy) | n/a |
 
 ```
-Clients ──► Caddy ──► /v1/*  → gateway ──► Gemini | Groq | (mock, flag-only)
-                  ├─► /api/* → control-plane
-                  ├─► /admin → admin-ui (static)
-                  └─► /agent → refund-agent + refund-chat (static)
+TOMATO_HOST ──► Caddy ─┬─► /v1/*    → gateway ×2 ──► Gemini | Groq | (mock, flag-only)
+                       ├─► /api/*   → control-plane
+                       └─► /admin/  → admin-ui (static)
+CHAT_HOST   ──► Caddy ─┬─► /api/*   → refund-agent
+                       └─► /        → refund-chat (static)
 
 gateway ──XADD──► Redis Stream ──► trace-worker ──► Postgres (traces)
 control-plane ──PUBLISH config:changed──► gateway (in-memory config reload)
@@ -137,10 +138,10 @@ tomato-ai/
 │   ├── backend/  gateway · control-plane · trace-worker · eval-runner · refund-agent · mcp-server
 │   └── frontend/ admin-ui · refund-chat
 ├── packages/     core · db · providers · guardrails · observability
-├── infra/        docker-compose.yml · Caddyfile · migrations/ · seeds/
-├── evaluation/   prompts/ · datasets/ (seeded by `pnpm db:seed:evals`) · reports/
-├── loadtest/     k6 scripts and results
-├── scripts/      smoke-providers.ts · create-eval-team.ts · seed-evals.ts
+├── infra/        docker-compose.yml (dev) · docker-compose.prod.yml · Caddyfile · .env.prod.example · migrations/
+├── evaluation/   prompts/ · datasets/ (seeded by `pnpm db:seed:evals`)
+├── scripts/      deploy.sh · prod.sh · seeds and key scripts · db-roles.ts · load-test.ts · smoke-providers.ts
+├── Dockerfile    one image for every backend service + the Caddy image with both UIs
 └── docs/
 ```
 
@@ -393,6 +394,29 @@ A second model is configured per provider as an extra fallback target, because f
 | Shadow traffic returns tool calls | Shadow responses are **stored and compared only, never executed** |
 | Agent eval runs | Tools run in **dry-run mode** against fixtures; evals never change live mock data |
 
+### 6.11 Provider dialects (found by probing, kept in recorded fixtures)
+
+Both providers claim OpenAI compatibility; neither is exact. Every difference below was observed on a live call, recorded under `packages/providers/src/__fixtures__/`, and is covered by a test that replays the recording.
+
+| Difference | Groq | Gemini | Gateway rule |
+|---|---|---|---|
+| Extra fields | `delta.reasoning`, `delta.channel`, `x_groq`, `queue_time`… | `extra_content.google.thought_signature` | Stripped: clients see pure OpenAI |
+| `delta.role` | First chunk only | Repeated on every chunk | Sent once, on the first emitted chunk |
+| Tool-call `index` | Present | **Missing** | Assigned in order of first appearance (the SDKs need it to assemble calls) |
+| `finish_reason` after a tool call | `tool_calls` | **`stop`** | Corrected to `tool_calls` (agents loop on it) |
+| Usage in streams | Final chunks | **Cumulative on every chunk** | Last value wins; always requested upstream (`include_usage`) for billing |
+| Rejected request fields | `extra_content` on messages | `seed`, `presence_penalty`, `frequency_penalty` | Messages rebuilt from an allow-list; unsupported sampling hints dropped and reported in `X-Tomato-Dropped-Params` |
+| SSE framing | Events split across TCP reads | Same | Line-buffered parser with a streaming UTF-8 decoder (tested with random splits and byte-by-byte Hindi text) |
+
+**Gemini thought signatures.** Gemini 3 attaches an opaque `thought_signature` to each function call and rejects the next turn with `400 "Function call is missing a thought_signature"` if the tool call comes back without it (verified). OpenAI clients don't know the field, so:
+1. the adapter strips it from the response and stores it in Redis: `tomato:sig:{team_id}:{tool_call_id}`, TTL 24 h, written after the response (off the hot path);
+2. when a conversation goes to Gemini, the adapter re-attaches stored signatures (one `MGET`, only when the history contains tool calls);
+3. a tool call with no stored signature (made by Groq before a failover, or expired) gets Google's documented placeholder `skip_thought_signature_validator`, on the first call of each step only (that is where Gemini puts real ones).
+
+This is what makes a conversation that started on Groq continue on Gemini after a failover. If Redis is down, placeholders are used and the request still succeeds.
+
+**Timeouts per model** (`catalog.ts`): a first-token timeout (e.g. 8 s for Groq, 10–20 s for Gemini) and a total timeout, enforced with one `AbortController` per upstream call that also fires when the client disconnects. A stream that ends without a `finish_reason` is treated as cut off (a failure), never as a short success.
+
 ---
 
 ## 7. Budgets, limits, accounting
@@ -478,7 +502,7 @@ A plain "check, then charge afterwards" lets 20 simultaneous requests all pass t
 | Email | RFC-practical pattern (local part, labels, a 2–24 letter TLD); a sentence's full stop is not part of it |
 | Aadhaar | 12 digits starting 2–9, in groups of 4 with one consistent separator (or none), **and a valid Verhoeff checksum**; a 16-digit card number is not one |
 | PAN | `AAAAA9999A` in any case, with a valid holder type in the 4th position (P, C, H, F, A, T, B, L, J, G) |
-| Hindi (bonus, Phase 13) | Normalization before matching: Devanagari digits ०–९ → 0–9; **Hindi number words** (शून्य, एक, दो … नौ) → digits; mixed Devanagari and Latin digits. Context words in Hindi (फ़ोन, मोबाइल, नंबर, आधार, पैन) and **Hinglish** ("mera number", "mobile no", "aadhaar card"). A dedicated Hindi and Hinglish test set, with precision and recall reported honestly |
+| Hindi (bonus, **not built**: design only) | Planned normalization before matching: Devanagari digits ०–९ → 0–9; **Hindi number words** (शून्य, एक, दो … नौ) → digits; mixed Devanagari and Latin digits. Context words in Hindi (फ़ोन, मोबाइल, नंबर, आधार, पैन) and **Hinglish** ("mera number", "mobile no", "aadhaar card"). A dedicated Hindi and Hinglish test set, with precision and recall reported honestly |
 
 Order IDs, amounts and dates are **not** PII and are never altered. Tests check this explicitly: a number glued to a word by `-` or `/` (`TMT-9876543210`, `ORD/…`) or after `#` is an identifier; after `₹`, `Rs`, `INR` or `$`, or with a decimal part, it is an amount. Overlapping matches go to the longer one (`9876543210@example.com` is one email). Every pattern is anchored by look-arounds and free of nested quantifiers, so a scan is linear in the text (tested on 200 KB hostile inputs). Code: `gateway/src/guardrails/pii/pii-detector.ts`, `verhoeff.ts`.
 
@@ -978,7 +1002,9 @@ All of them run in the integration tests with a scripted model (`tests/integrati
 One Postgres instance with **logically separate schemas**: clear ownership by service, without the overhead of running several databases.
 
 ### 13.2 Postgres schemas, ownership and least privilege
-Each service connects as its own database role with the minimum permissions it needs.
+The table is the **target** permission model. What is deployed today:
+- **refund-agent** connects as its own role, `tomato_refund` (`pnpm db:roles`, `packages/db/src/roles.ts`): it can read and write the `refund` schema and nothing else. A test proves it gets `permission denied` on `platform.teams`, `platform.api_keys`, `platform.usage_ledger` and `obs.traces` (`tests/integration/db-roles.test.ts`). It also needs `EXECUTE` on the two `platform` trigger functions its tables use, because Postgres runs trigger functions with the caller's privileges.
+- **gateway, control-plane, trace-worker and eval-runner** share the owner role. Splitting them into the roles below is the production plan (§22): each role gets the grants in this table.
 
 | Schema | Owner (writes) | Others |
 |---|---|---|
@@ -1171,39 +1197,75 @@ customers ──< sessions
 
 ## 15. Deployment and scaling
 
-- One EC2 t3.medium running Docker Compose: Caddy, gateway ×2, control-plane, trace-worker, eval-runner, refund-agent, mcp-server, Postgres, Redis.
-- **Path to production:** ECS behind an ALB, RDS, ElastiCache, KMS for `PII_VAULT_KEY`, ClickHouse for traces. Only configuration changes.
-- **What breaks first at 10× traffic:**
-  1. Provider rate limits.
-  2. The embedding call in the cache path.
-  3. Postgres doing three jobs (control plane, vectors, traces).
-  4. A single Redis instance.
-  5. The gateway itself, last, because it's stateless.
+**Where:** one EC2 `t3.medium` (2 vCPU, 4 GB, Ubuntu, 30 GB gp3, 2 GB swap) in `ap-south-1`, running Docker Compose. Ports 80 and 443 are open to the world, 22 only to the operator's IP.
+
+**What runs** (`infra/docker-compose.prod.yml`, project `tomato-prod`). Every container has a memory limit that fits the 4 GB server, a log size cap and `restart: unless-stopped`:
+
+| Container | From | Notes |
+|---|---|---|
+| `caddy` | `tomato-caddy` image (Caddy + both UIs' static files) | The only container with published ports: 80, 443, 443/udp (HTTP/3). Gets and renews HTTPS certificates itself (Let's Encrypt) |
+| `gateway` ×2 | `tomato-app` image | Caddy finds both replicas through Docker DNS (`dynamic a`, refreshed every 5 s) and balances round-robin; a failed replica is skipped for 30 s |
+| `control-plane`, `trace-worker`, `eval-runner` | `tomato-app` | Same image, a different start command |
+| `refund-agent` | `tomato-app` | Connects to Postgres as `tomato_refund`, the role limited to the `refund` schema (§13.2) |
+| `postgres`, `redis` | `pgvector/pgvector:pg16`, `redis:7-alpine` | Not reachable from outside: no published ports. Redis uses AOF persistence and `noeviction` (budget counters must never be evicted) |
+
+**Two hostnames, one Caddy** (`infra/Caddyfile`):
+- `TOMATO_HOST`: `/v1/*` → gateway, `/api/*` → control-plane, `/admin/` → admin console.
+- `CHAT_HOST`: `/api/*` → refund-agent, `/` → refund chat.
+
+The chat gets its own hostname because both the control plane and the refund agent serve `/api`. A separate origin also keeps the console's and the shop's cookies apart. Without a domain, [sslip.io](https://sslip.io) names work (`tomato.<ip>.sslip.io`, `chat.<ip>.sslip.io`), and Let's Encrypt issues certificates for them.
+
+**Streaming through the proxy:** `flush_interval -1` on the gateway and refund-agent routes, so Caddy forwards every SSE chunk as it arrives.
+
+**Security headers:**
+- Both UIs get a strict CSP: `script-src 'self'`, no inline scripts. The admin console's theme script is therefore a file (`public/theme-init.js`).
+- Also: HSTS, `X-Frame-Options: DENY`, `nosniff`, and no `Server` header.
+- Hashed assets are cached for a year; `index.html` is never cached, so a deploy is visible immediately.
+
+**Images** (`Dockerfile`, one file, four stages):
+- `source` runs `pnpm install --frozen-lockfile`.
+- `ui` builds both frontends.
+- `app` is the backend image, as the `node` user, `NODE_ENV=production`. Services run TypeScript with `tsx` (no compile step, §22).
+- `caddy` copies the two `dist/` folders into Caddy.
+
+`.dockerignore` keeps `.env`, `.git` and `node_modules` out of the build.
+
+**Deploy and update: the same command** (`scripts/deploy.sh`). Every step can run again safely:
+1. `.env` is created from `infra/.env.prod.example`, with mode 600. Empty secrets are generated with `openssl rand`; missing required values stop the script with their names.
+2. Images are built one after the other.
+3. Postgres and Redis start. Migrations, model prices and the refund role (`pnpm db:roles`) are applied.
+4. First deploy only: the eval runner's and the refund agent's API keys are created and written to `.env`.
+5. Demo data: prompts and datasets, the refund shop, the console test logins (passwords from `.env`).
+6. Every service starts; `--wait` returns only when all health checks pass.
+
+The setup steps run in a one-off `tools` container (same image, the `tools` profile) on the Compose network, so the database is never exposed to the host. `scripts/prod.sh` wraps `docker compose` for day-to-day use: `./scripts/prod.sh ps`, `logs -f gateway`, `restart control-plane`.
+
+**Verified** with the production stack (Caddy on HTTPS):
+- From a fresh database: `/api/eval/team` → key; `/api/eval/providers`.
+- Gateway calls through Caddy: plain, streamed (chunks arrive over time, not at the end), chaos failover (`fail-provider=groq` → Gemini, `X-Tomato-Fallback: true`), a blocked topic.
+- Requests spread over both gateway replicas.
+- Admin console and refund chat sign-in; a streamed agent turn with tool calls.
+- `tomato_refund` denied on `platform.teams`.
+- Both UIs render in Chrome with no CSP violations; `caddy validate`.
+- A second `deploy.sh` run keeps the keys and data.
+
+**Cost** (`ap-south-1`, on-demand):
+- t3.medium ≈ $0.045/h, EBS ≈ $0.09/day, public IPv4 $0.005/h: about **$1.30 a day**.
+- The instance uses **Standard** CPU credits, so a CPU spike slows it down instead of billing extra.
+- An AWS Budgets alert watches the credit.
+
+**Path to production:**
+- ECS behind an ALB; RDS with a role per service (§13.2); ElastiCache; KMS for `PII_VAULT_KEY`; ClickHouse for traces.
+- The code doesn't change, only configuration.
+
+**What breaks first at 10× traffic:**
+1. Provider rate limits.
+2. The embedding call in the cache path.
+3. Postgres doing three jobs (control plane, vectors, traces).
+4. A single Redis instance.
+5. The gateway itself, last, because it's stateless.
 
 ---
-
-### 6.11 Provider dialects (found by probing, kept in recorded fixtures)
-
-Both providers claim OpenAI compatibility; neither is exact. Every difference below was observed on a live call, recorded under `packages/providers/src/__fixtures__/`, and is covered by a test that replays the recording.
-
-| Difference | Groq | Gemini | Gateway rule |
-|---|---|---|---|
-| Extra fields | `delta.reasoning`, `delta.channel`, `x_groq`, `queue_time`… | `extra_content.google.thought_signature` | Stripped: clients see pure OpenAI |
-| `delta.role` | First chunk only | Repeated on every chunk | Sent once, on the first emitted chunk |
-| Tool-call `index` | Present | **Missing** | Assigned in order of first appearance (the SDKs need it to assemble calls) |
-| `finish_reason` after a tool call | `tool_calls` | **`stop`** | Corrected to `tool_calls` (agents loop on it) |
-| Usage in streams | Final chunks | **Cumulative on every chunk** | Last value wins; always requested upstream (`include_usage`) for billing |
-| Rejected request fields | `extra_content` on messages | `seed`, `presence_penalty`, `frequency_penalty` | Messages rebuilt from an allow-list; unsupported sampling hints dropped and reported in `X-Tomato-Dropped-Params` |
-| SSE framing | Events split across TCP reads | Same | Line-buffered parser with a streaming UTF-8 decoder (tested with random splits and byte-by-byte Hindi text) |
-
-**Gemini thought signatures.** Gemini 3 attaches an opaque `thought_signature` to each function call and rejects the next turn with `400 "Function call is missing a thought_signature"` if the tool call comes back without it (verified). OpenAI clients don't know the field, so:
-1. the adapter strips it from the response and stores it in Redis: `tomato:sig:{team_id}:{tool_call_id}`, TTL 24 h, written after the response (off the hot path);
-2. when a conversation goes to Gemini, the adapter re-attaches stored signatures (one `MGET`, only when the history contains tool calls);
-3. a tool call with no stored signature (made by Groq before a failover, or expired) gets Google's documented placeholder `skip_thought_signature_validator`, on the first call of each step only (that is where Gemini puts real ones).
-
-This is what makes a conversation that started on Groq continue on Gemini after a failover. If Redis is down, placeholders are used and the request still succeeds.
-
-**Timeouts per model** (`catalog.ts`): a first-token timeout (e.g. 8 s for Groq, 10–20 s for Gemini) and a total timeout, enforced with one `AbortController` per upstream call that also fires when the client disconnects. A stream that ends without a `finish_reason` is treated as cut off (a failure), never as a short success.
 
 ## 15A. OpenAI compatibility contract
 
@@ -1324,26 +1386,48 @@ Lets an AI assistant (Claude Desktop, Claude Code, any MCP client) answer questi
 | `run_eval(team, prompt, versions, models, dataset, dataset_version?, confirm)` | Write (owner or platform admin, two calls) | "Evaluate v3 against v2" |
 | `promote_prompt(team, prompt, label, version, reason, eval_run_id?, confirm)` | Write (owner or platform admin, two calls, audited) | "Roll production back to v2" |
 
-**Connect it.** Claude Code: `claude mcp add tomato -- pnpm --silent --dir <repo>/apps/backend/mcp-server start`. Claude Desktop, in `claude_desktop_config.json`:
+**Connect it.** Only the control plane must be running (`pnpm dev:control-plane`); the client starts the MCP server itself, and the server reads the repository's `.env` (the identity and `CONTROL_PLANE_URL`).
 
-```json
-{
-  "mcpServers": {
-    "tomato": {
-      "command": "pnpm",
-      "args": ["--silent", "--dir", "<repo>/apps/backend/mcp-server", "start"]
+- **Claude Code** (CLI or the VS Code extension, which share settings):
+
+  ```bash
+  claude mcp add tomato -- pnpm --silent --dir <repo>/apps/backend/mcp-server start
+  claude mcp list        # tomato: ... ✓ Connected
+  claude mcp remove tomato
+  ```
+
+  In a new chat, `/mcp` lists the server and its 11 tools.
+
+- **Claude Desktop**, in `~/Library/Application Support/Claude/claude_desktop_config.json`, then restart the app. Give the full path to pnpm (`which pnpm`): the app does not see the shell's `PATH`.
+
+  ```json
+  {
+    "mcpServers": {
+      "tomato": {
+        "command": "/full/path/to/pnpm",
+        "args": ["--silent", "--dir", "<repo>/apps/backend/mcp-server", "start"]
+      }
     }
   }
-}
-```
+  ```
 
-The server reads the repository's `.env` (the identity and `CONTROL_PLANE_URL`). `--silent` matters: without it pnpm prints its banner on stdout, which breaks the protocol. Over HTTP: `MCP_TRANSPORT=http pnpm dev:mcp-server`, then point the client at `http://127.0.0.1:8083/mcp` with the bearer token.
+- **MCP Inspector**, to call each tool by hand and see its raw JSON (no model involved): `npx @modelcontextprotocol/inspector pnpm --silent --dir apps/backend/mcp-server start`, then Connect → Tools.
+
+- **Over HTTP:** `MCP_TRANSPORT=http pnpm dev:mcp-server` (with `MCP_HTTP_TOKEN` set), then point the client at `http://127.0.0.1:8083/mcp` with `Authorization: Bearer <token>`.
+
+`--silent` matters: without it pnpm prints its banner on stdout, which breaks the protocol.
+
+**Questions to try:** "Which team spent the most in the last 7 days?" · "Is any provider degraded right now?" · "Show the 5 slowest requests today and explain the slowest one." · "What's live in production for the refund-agent prompt?" · "Roll refund-agent production back to version 2, v3 regressed" (the assistant shows the preview and waits for a yes). With `MCP_USER_EMAIL` set to a viewer, the same rollback ends in "Not allowed for this identity": the console's roles, through an assistant.
+
+**Verified live** against the local control plane: a real MCP client started the server over stdio with the command above and called the read tools (teams, spend, provider health, trace search and detail, team usage, prompt, eval runs); all answered, and the only output on stderr was the startup log line.
 
 **Tests:** `mcp.test.ts` drives the real server through an in-memory MCP client (the tool list and annotations; preview and confirm of both writes; refusals; argument validation; HTTP auth, 405, bad JSON) and `control-plane-client.test.ts` covers sign-in, the cookie, signing in again after a 401, and errors.
 
 ---
 
-## 19. A/B routing with online metrics (bonus)
+## 19. A/B routing with online metrics (bonus, not built)
+
+Design only: this bonus was not built, for time. Today a route has one model order (§6.1); shadow traffic (§11.3) compares a candidate model without serving its answers.
 
 - A route policy may define an **experiment** with weighted **arms**, e.g. `{A: gemini-flash 50%, B: llama-70b 50%}`.
 - **Sticky assignment:** `hash(experiment · session or user) mod 100`, so one conversation never switches model halfway.
@@ -1382,7 +1466,7 @@ The server reads the repository's `.env` (the identity and `CONTROL_PLANE_URL`).
 
 | Layer | Scope | Examples |
 |---|---|---|
-| Unit | Pure logic, no I/O | Circuit breaker state machine, retry budget, error classification, sliding-window limiter, **budget reserve/settle under concurrency**, PII detectors (Verhoeff, PAN, phone, Hindi), PII vault crypto and restore, cache guards (entity, negation, write-time check), SSE parser (random splits), prompt template rendering |
+| Unit | Pure logic, no I/O | Circuit breaker state machine, retry budget, error classification, sliding-window limiter, **budget reserve/settle under concurrency**, PII detectors (Verhoeff, PAN, phone), PII vault crypto and restore, cache guards (entity, negation, write-time check), SSE parser (random splits), prompt template rendering |
 | Integration | Real Postgres and Redis (Docker) | Hot path end to end with the mock provider; budget Lua scripts under concurrency; ledger writer (redelivery, out-of-order events, a crashed consumer's entries reclaimed, dead letters); reconciliation (raise only, never lower, the lock); trace pipeline (`XADD` → worker → table); promotion via pub/sub (the gateway follows each label move live); eval runs end to end against a policy-following mock model (scores, Wilson intervals, ₹ from the ledger, SKIP LOCKED, takeover and resume); the database's own rules for prompts and evals (immutability, label ownership, one result per cell). Tests never commit ledger rows (rolled-back transactions) and use ids that production can't produce |
 | Compatibility | Official clients | `openai` SDK and LangChain `ChatOpenAI`: non-stream, stream, tool calls, errors |
 | Contract | The evaluators' interface | `/api/eval/team`, `/api/eval/providers`, `X-Tomato-Chaos` for every provider × stream/non-stream × tools, `"model": "auto"`, 429 formats |
@@ -1412,7 +1496,7 @@ The server reads the repository's `.env` (the identity and `CONTROL_PLANE_URL`).
   - Topic similarity is calibrated on one small set (§8.3); a threshold per team is not exposed yet.
 - **Guardrails:**
   - Topic blocking by meaning (§8.3) catches rephrasings the phrase check misses, but it is a similarity threshold, not a classifier: an adversarial rephrasing can still score below it, and when no embedding is available only phrases are checked.
-  - A phone number glued to a word without a separator rule (`Mob-9876543210`, `mob9876543210`) is not detected: the same shape as an order id, and precision was chosen over recall (§8.1). Hindi PII detection (Phase 13) is pattern-based.
+  - A phone number glued to a word without a separator rule (`Mob-9876543210`, `mob9876543210`) is not detected: the same shape as an order id, and precision was chosen over recall (§8.1). Hindi PII detection (Devanagari digits, Hindi number words) is not built (§8.1): such a number passes undetected.
   - `POST /v1/pii/restore` is authenticated and scoped but not rate-limited or metered.
   - JSON-schema `format` keywords are not checked, and a client schema's own `pattern` regexes run as given: a pathological pattern could stall a gateway process (production: a regex engine with linear time, such as RE2, or validation in a worker thread).
   - The restore audit rides the trace event, so under the pressure that drops traces (§10.3) an audit row can be lost too; the restore itself is unaffected.
@@ -1469,6 +1553,11 @@ The server reads the repository's `.env` (the identity and `CONTROL_PLANE_URL`).
   - The audit log names the identity, not that the change came through MCP.
   - The HTTP transport's bearer token is one shared secret, with no per-client tokens or OAuth; it binds to `127.0.0.1` by default and is meant to sit behind Caddy on HTTPS.
   - Stateless HTTP: no server-to-client notifications (progress of a running eval is read with `list_eval_runs`).
+- **Deployment (§15):**
+  - One server: the two gateway replicas protect against a crashed process, not a lost machine. Postgres and Redis run on the same server, with Docker volumes and no automated backups.
+  - Database roles: only the refund agent has its own role so far (§13.2); the other four services share the owner role.
+  - Services run TypeScript through `tsx`, without a build step: simpler to explain and debug, at the cost of a slower start and a larger image.
+  - The MCP server is not deployed: it runs next to the AI assistant that uses it (§18).
 
 ---
 
@@ -1478,7 +1567,7 @@ The server reads the repository's `.env` (the identity and `CONTROL_PLANE_URL`).
 |---|---|---|
 | Repo is **public**, created after the brief unlocked | GitHub repo settings; creation date visible on the repo | Before the first push (done) |
 | **Commits across all days** | `git log --format='%ad %s' --date=short` shows commits on every working day (22 and 23 Dec). One commit per phase, each a working state | After every phase |
-| **No secrets** in the repo **or its history** | `.env` git-ignored (only `.env.example` tracked); CI gitleaks job scans each push's commits; a full-history gitleaks scan before submitting; manual scan of tracked files for the real key values before submitting; recorded fixtures contain no keys (checked). If a secret ever lands in a commit: **rotate the key first**, then rewrite history | Every push (CI) + final check |
+| **No secrets** in the repo **or its history** | `.env` git-ignored (only `.env.example` tracked); CI gitleaks job scans each push's commits; a full-history gitleaks scan before submitting; manual scan of tracked files for the real key values before submitting; recorded fixtures contain no keys (checked). If a secret ever lands in a commit: **rotate the key first**, then rewrite history. Full-history scan (23 Dec): one finding, a made-up UUID in an early test file (`usage-events.test.ts`, commit `2ac6aaf`), not a secret; the current file no longer matches the pattern, so history was not rewritten | Every push (CI) + final check |
 | **Live link works in an incognito window** | Final run in a private window, logged out, no cache: admin UI login with each test login, refund chat end to end, the README's `curl` examples against the live URL, valid HTTPS certificate, the eval hooks reachable | Phase 5 (first deploy) and Phase 14 (final) |
 | **README.md**: setup, `.env.example`, test logins, feature status, AI usage log | Outline in §25; every command in it is run from a fresh clone before submitting | Phase 14 |
 | **ARCHITECTURE.md**: diagram, data model, trade-offs | §2.1 (diagram), §13 (data model), §24 (trade-offs) | Kept in sync with code each phase |
@@ -1534,4 +1623,5 @@ The README is written for someone seeing the project for the first time, in this
 6. **Load test results** (§17): the table, environment and reproduction command.
 7. **Architecture**: a short summary that links to this document.
 8. **AI usage log**: which AI tools were used and for what (design discussion, code generation, test writing); how output was verified (live provider probes, recorded fixtures, tests, manual review of every module); and concrete cases where AI output was wrong and caught. Examples: TypeScript 7 lacks the compiler API that typescript-eslint needs; Gemini appeared not to send `[DONE]` until the raw bytes were checked; an early claim that PII-token answers could be cached, later corrected.
-9. **Known limitations**: links to §22.
+9. **Connect an AI assistant (MCP)**: the `claude mcp add` command, the Claude Desktop config, the MCP Inspector, and three questions to try (§18).
+10. **Known limitations**: links to §22.

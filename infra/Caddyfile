@@ -1,0 +1,84 @@
+# Caddy at the edge (docs/ARCHITECTURE.md §15): HTTPS certificates from
+# Let's Encrypt, the two UIs as static files, and the services behind them.
+#
+#   {$TOMATO_HOST}   /v1/*    gateway (every replica)
+#                    /api/*   control plane (admin API, /api/eval/* hooks)
+#                    /admin/  admin console
+#   {$CHAT_HOST}     /api/*   refund agent;  /  refund chat
+#
+# The chat has a host of its own: each app's session cookie stays on its host.
+
+(common) {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+}
+
+# A UI's files. Hashed assets are cached for good; everything else (index.html,
+# theme-init.js, favicon) is checked on every load, so a deploy shows at once.
+(spa) {
+	header {
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+		X-Frame-Options "DENY"
+	}
+	@assets path /assets/*
+	header @assets Cache-Control "public, max-age=31536000, immutable"
+	@other not path /assets/*
+	header @other Cache-Control "no-cache"
+	encode zstd gzip
+	try_files {path} /index.html
+	file_server
+}
+
+{$TOMATO_HOST} {
+	import common
+
+	# Never buffered and never compressed: each SSE chunk leaves as it arrives (§5).
+	handle /v1/* {
+		reverse_proxy {
+			dynamic a {
+				name gateway
+				port 8080
+				refresh 5s
+			}
+			lb_policy round_robin
+			# A replica that cannot be reached is skipped (connection errors are
+			# retried on the other one; a request it received is never resent).
+			lb_try_duration 5s
+			fail_duration 30s
+			flush_interval -1
+		}
+	}
+
+	handle /api/* {
+		reverse_proxy control-plane:8081
+	}
+
+	redir /admin /admin/
+	handle_path /admin/* {
+		root * /srv/admin
+		import spa
+	}
+
+	handle {
+		redir * /admin/
+	}
+}
+
+{$CHAT_HOST} {
+	import common
+
+	handle /api/* {
+		reverse_proxy refund-agent:8082 {
+			flush_interval -1 # the chat's answers arrive as SSE
+		}
+	}
+
+	handle {
+		root * /srv/chat
+		import spa
+	}
+}
