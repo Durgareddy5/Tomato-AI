@@ -55,9 +55,9 @@ function fakeApi(overrides: Record<string, unknown> = {}) {
   return { api, calls };
 }
 
-async function connect(api: ControlPlaneApi) {
+async function connect(api: ControlPlaneApi, opts: { readOnly?: boolean } = {}) {
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
-  await createMcpServer(api).connect(serverSide);
+  await createMcpServer(api, opts).connect(serverSide);
   const client = new Client({ name: 'test', version: '1.0.0' });
   await client.connect(clientSide);
   return client;
@@ -87,6 +87,28 @@ describe('mcp tools', () => {
     expect(readOnly).not.toContain('run_eval');
     expect(readOnly).not.toContain('promote_prompt');
     expect(readOnly).toHaveLength(9);
+  });
+
+  it('read-only: only the 9 read tools exist, and a write tool cannot be called', async () => {
+    const { api, calls } = fakeApi();
+    const client = await connect(api, { readOnly: true });
+    const { tools } = await client.listTools();
+    expect(tools).toHaveLength(9);
+    expect(tools.every((t) => t.annotations?.readOnlyHint)).toBe(true);
+    expect(client.getInstructions()).toContain('read-only');
+    const r = await client.callTool({
+      name: 'promote_prompt',
+      arguments: {
+        team: 'payments',
+        prompt: 'refund',
+        label: 'production',
+        version: 1,
+        reason: 'x',
+        confirm: true,
+      },
+    });
+    expect(r.isError).toBe(true);
+    expect(calls.filter((c) => c.method !== 'GET')).toEqual([]);
   });
 
   it('run_eval previews without starting anything, and starts only with confirm', async () => {
@@ -207,9 +229,9 @@ describe('mcp http transport', () => {
   let http: Server | undefined;
   afterEach(() => new Promise<void>((done) => (http ? http.close(() => done()) : done())));
 
-  async function start() {
+  async function start(readOnly = false) {
     const logger = createLogger({ service: 'test', level: 'silent' });
-    http = createServer(createHttpHandler({ api: fakeApi().api, token: TOKEN, logger }));
+    http = createServer(createHttpHandler({ api: fakeApi().api, token: TOKEN, logger, readOnly }));
     await new Promise<void>((done) => http!.listen(0, '127.0.0.1', done));
     return `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
   }
@@ -246,6 +268,19 @@ describe('mcp http transport', () => {
     expect(text).toContain('promote_prompt');
   });
 
+  it('read-only over HTTP: the write tools are not listed', async () => {
+    const base = await start(true);
+    const res = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: headers(TOKEN),
+      body: JSON.stringify(rpc),
+    });
+    const text = await res.text();
+    expect(text).toContain('top_spending_teams');
+    expect(text).not.toContain('promote_prompt');
+    expect(text).not.toContain('run_eval');
+  });
+
   it('refuses a body that is not JSON', async () => {
     const base = await start();
     const res = await fetch(`${base}/mcp`, {
@@ -274,6 +309,10 @@ describe('mcp env and token check', () => {
     expect(loadMcpEnv({ ADMIN_TOKEN: 'x'.repeat(32) })).toMatchObject({
       MCP_TRANSPORT: 'stdio',
       MCP_HTTP_PORT: 8083,
+      MCP_READ_ONLY: false,
     });
+    expect(loadMcpEnv({ ADMIN_TOKEN: 'x'.repeat(32), MCP_READ_ONLY: 'true' }).MCP_READ_ONLY).toBe(
+      true,
+    );
   });
 });

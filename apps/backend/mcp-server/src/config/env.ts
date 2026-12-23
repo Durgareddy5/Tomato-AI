@@ -1,4 +1,4 @@
-import { loadEnv } from '@tomato/core';
+import { envFlag, loadEnv } from '@tomato/core';
 import { z } from 'zod';
 
 /**
@@ -27,6 +27,12 @@ export const mcpEnvSchema = z
     MCP_HTTP_PORT: z.coerce.number().int().min(1).max(65_535).default(8083),
     /** Bearer token every HTTP client must send (openssl rand -hex 32). */
     MCP_HTTP_TOKEN: z.string().min(32).optional(),
+    /**
+     * Only the read tools: run_eval and promote_prompt are not registered, so
+     * no client can call them whatever identity the server runs as. For a
+     * deployment that shares one MCP token (§15).
+     */
+    MCP_READ_ONLY: envFlag(false),
     MCP_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(15_000),
   })
   .refine((e) => Boolean(e.MCP_USER_EMAIL) === Boolean(e.MCP_USER_PASSWORD), {

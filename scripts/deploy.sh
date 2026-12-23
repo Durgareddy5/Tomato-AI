@@ -47,7 +47,7 @@ fi
 chmod 600 "$env_file"
 
 # Secrets that are still empty get a random value. Never printed.
-for name in POSTGRES_PASSWORD REFUND_DB_PASSWORD ADMIN_TOKEN KEY_HASH_PEPPER REFUND_AGENT_SECRET; do
+for name in POSTGRES_PASSWORD REFUND_DB_PASSWORD ADMIN_TOKEN KEY_HASH_PEPPER REFUND_AGENT_SECRET MCP_HTTP_TOKEN; do
   if [[ -z "$(get "$name")" ]]; then
     set_var "$name" "$(openssl rand -hex 32)"
     echo "generated $name"
@@ -118,5 +118,6 @@ Deployed:
   admin console   https://$(get TOMATO_HOST)/admin/
   gateway         https://$(get TOMATO_HOST)/v1/chat/completions
   refund chat     https://$(get CHAT_HOST)/
+  MCP (read-only) https://$(get TOMATO_HOST)/mcp   token: MCP_HTTP_TOKEN in $env_file
 Logs: ./scripts/prod.sh logs -f --tail 100 <service>
 EOF

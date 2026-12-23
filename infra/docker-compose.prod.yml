@@ -149,6 +149,32 @@ services:
         ]
     deploy: { resources: { limits: { memory: 384m } } }
 
+  # MCP over HTTP for remote AI assistants (§18): read-only, as the platform
+  # admin (ADMIN_TOKEN, from .env, never leaves the server). Clients send
+  # MCP_HTTP_TOKEN. No database: every tool is a control-plane call.
+  mcp-server:
+    <<: *app
+    command: ['node', '--import', 'tsx', 'apps/backend/mcp-server/src/server.ts']
+    environment:
+      CONTROL_PLANE_URL: http://control-plane:8081
+      MCP_TRANSPORT: http
+      MCP_HTTP_HOST: 0.0.0.0
+      MCP_HTTP_PORT: '8083'
+      MCP_HTTP_TOKEN: ${MCP_HTTP_TOKEN:?set in .env}
+      MCP_READ_ONLY: 'true'
+    depends_on:
+      control-plane: { condition: service_healthy }
+    healthcheck:
+      <<: *ready
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:8083/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+    deploy: { resources: { limits: { memory: 256m } } }
+
   caddy:
     image: tomato-caddy:latest
     pull_policy: never
@@ -164,7 +190,7 @@ services:
     volumes:
       - caddy-data:/data # certificates: kept, so a restart never asks Let's Encrypt again
       - caddy-config:/config
-    depends_on: [gateway, control-plane, refund-agent]
+    depends_on: [gateway, control-plane, refund-agent, mcp-server]
     deploy: { resources: { limits: { memory: 128m } } }
     logging: *logging
 

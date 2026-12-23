@@ -4,6 +4,7 @@
 #   {$TOMATO_HOST}   /v1/*    gateway (every replica)
 #                    /api/*   control plane (admin API, /api/eval/* hooks)
 #                    /admin/  admin console
+#                    /mcp     MCP server (read-only, bearer token)
 #   {$CHAT_HOST}     /api/*   refund agent;  /  refund chat
 #
 # The chat has a host of its own: each app's session cookie stays on its host.
@@ -55,6 +56,13 @@
 
 	handle /api/* {
 		reverse_proxy control-plane:8081
+	}
+
+	# MCP Streamable HTTP; its answers can be SSE.
+	handle /mcp {
+		reverse_proxy mcp-server:8083 {
+			flush_interval -1
+		}
 	}
 
 	redir /admin /admin/

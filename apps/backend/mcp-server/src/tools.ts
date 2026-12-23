@@ -12,7 +12,8 @@ import { ControlPlaneError, type ControlPlaneApi } from './control-plane-client'
  * Answers are JSON text with only the fields a question needs (a model reads
  * them), never secrets: keys appear by public prefix only, as in the API.
  * The two write tools do nothing until called again with confirm: true; the
- * first call returns what would change.
+ * first call returns what would change. With readOnly they are not
+ * registered at all.
  */
 
 const WINDOW = z.enum(['15m', '1h', '24h', '7d']).default('24h').describe('Time window ending now');
@@ -53,7 +54,11 @@ const safe =
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export function registerTools(server: McpServer, api: ControlPlaneApi): void {
+export function registerTools(
+  server: McpServer,
+  api: ControlPlaneApi,
+  opts: { readOnly?: boolean } = {},
+): void {
   /** A team by id or name, among the teams this identity can see. */
   async function teamOf(input: string): Promise<Team> {
     const { data } = await api.get<{ data: Team[] }>('/teams');
@@ -385,6 +390,7 @@ export function registerTools(server: McpServer, api: ControlPlaneApi): void {
   );
 
   // ------------------------------------------------------------------ write
+  if (opts.readOnly) return;
 
   server.registerTool(
     'run_eval',

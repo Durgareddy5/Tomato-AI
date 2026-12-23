@@ -24,23 +24,31 @@ const auth: Auth =
     : { kind: 'admin_token', token: env.ADMIN_TOKEN! };
 const api = new ControlPlaneClient(env.CONTROL_PLANE_URL, auth, env.MCP_REQUEST_TIMEOUT_MS);
 const identity = auth.kind === 'user' ? 'console user' : 'platform admin (ADMIN_TOKEN)';
+const readOnly = env.MCP_READ_ONLY;
 
 if (env.MCP_TRANSPORT === 'stdio') {
-  const server = createMcpServer(api);
+  const server = createMcpServer(api, { readOnly });
   await server.connect(new StdioServerTransport());
   logger.info(
-    { transport: 'stdio', control_plane: env.CONTROL_PLANE_URL, identity },
+    { transport: 'stdio', control_plane: env.CONTROL_PLANE_URL, identity, read_only: readOnly },
     'mcp server ready',
   );
   const stop = () => void server.close().finally(() => process.exit(0));
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
 } else {
-  const http = createServer(createHttpHandler({ api, token: env.MCP_HTTP_TOKEN!, logger }));
+  const http = createServer(
+    createHttpHandler({ api, token: env.MCP_HTTP_TOKEN!, logger, readOnly }),
+  );
   http.requestTimeout = 60_000;
   http.listen(env.MCP_HTTP_PORT, env.MCP_HTTP_HOST, () => {
     logger.info(
-      { transport: 'http', url: `http://${env.MCP_HTTP_HOST}:${env.MCP_HTTP_PORT}/mcp`, identity },
+      {
+        transport: 'http',
+        url: `http://${env.MCP_HTTP_HOST}:${env.MCP_HTTP_PORT}/mcp`,
+        identity,
+        read_only: readOnly,
+      },
       'mcp server ready',
     );
   });

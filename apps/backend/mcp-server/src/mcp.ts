@@ -8,14 +8,23 @@ import { registerTools } from './tools';
 
 export const SERVER_INFO = { name: 'tomato-platform', version: '1.0.0' } as const;
 
-/** One MCP server with every platform tool, on the given control-plane identity. */
-export function createMcpServer(api: ControlPlaneApi): McpServer {
+const ABOUT =
+  'Tools for the Tomato AI platform (the internal LLM gateway): spend, usage, provider health, request traces, prompts and eval runs. ';
+
+/**
+ * One MCP server with the platform tools, on the given control-plane
+ * identity: every tool, or with readOnly only the ones that change nothing.
+ */
+export function createMcpServer(
+  api: ControlPlaneApi,
+  opts: { readOnly?: boolean } = {},
+): McpServer {
   const server = new McpServer(SERVER_INFO, {
-    instructions:
-      'Tools for the Tomato AI platform (the internal LLM gateway): spend, usage, provider health, request traces, prompts and eval runs. ' +
-      'run_eval and promote_prompt change things: call them first without confirm, show the person the preview, and only call again with confirm: true after they agree.',
+    instructions: opts.readOnly
+      ? `${ABOUT}This server is read-only: it can answer questions, not start evals or promote prompts.`
+      : `${ABOUT}run_eval and promote_prompt change things: call them first without confirm, show the person the preview, and only call again with confirm: true after they agree.`,
   });
-  registerTools(server, api);
+  registerTools(server, api, opts);
   return server;
 }
 
@@ -60,7 +69,12 @@ function rpcError(
  * GET (a server-to-client stream) and DELETE (end a session) have no
  * meaning without sessions: 405.
  */
-export function createHttpHandler(opts: { api: ControlPlaneApi; token: string; logger: Logger }) {
+export function createHttpHandler(opts: {
+  api: ControlPlaneApi;
+  token: string;
+  logger: Logger;
+  readOnly?: boolean;
+}) {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const path = (req.url ?? '/').split('?')[0];
     if (path === '/health' && req.method === 'GET') {
@@ -92,7 +106,7 @@ export function createHttpHandler(opts: { api: ControlPlaneApi; token: string; l
         : rpcError(res, 400, -32700, 'Parse error: the body is not JSON.');
     }
 
-    const server = createMcpServer(opts.api);
+    const server = createMcpServer(opts.api, { readOnly: opts.readOnly });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     res.on('close', () => {
       void transport.close();
