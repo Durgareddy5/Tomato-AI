@@ -32,4 +32,6 @@ export interface RoutingPolicyInput {
   timeoutMs: number;
   /** In order: position = index. */
   entries: Array<{ provider: string; model: string; role: 'primary' | 'fallback'; weight: number }>;
+  /** Shadow traffic (§11.3): stored as an entry with role 'shadow', weight = sample %. */
+  shadow: { provider: string; model: string; sample_pct: number } | null;
 }

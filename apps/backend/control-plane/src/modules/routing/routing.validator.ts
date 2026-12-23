@@ -7,7 +7,8 @@ export const routingRouteParam = z.object({ route: z.string().regex(ROUTE_NAME_P
 /**
  * PUT /api/teams/:id/routing[/:route]: the whole policy. Entries in order:
  * primaries are ranked by the strategy, fallbacks are tried in this order
- * after them (§6.1). Shadow entries arrive with shadow traffic (§11.3).
+ * after them (§6.1). `shadow`: a candidate model that gets a copy of
+ * `sample_pct`% of the policy's requests after the response (§11.3); null = none.
  */
 export const putRoutingBody = z
   .object({
@@ -26,6 +27,15 @@ export const putRoutingBody = z
       )
       .min(1)
       .max(10),
+    shadow: z
+      .object({
+        provider: z.string().min(1).max(32),
+        model: z.string().min(1).max(200),
+        sample_pct: z.number().int().min(1).max(100),
+      })
+      .strict()
+      .nullable()
+      .default(null),
   })
   .strict()
   .refine((b) => b.entries.some((e) => e.role === 'primary'), {
@@ -35,4 +45,8 @@ export const putRoutingBody = z
   .refine((b) => new Set(b.entries.map((e) => e.model)).size === b.entries.length, {
     message: 'each model may appear once',
     path: ['entries'],
+  })
+  .refine((b) => !b.shadow || !b.entries.some((e) => e.model === b.shadow!.model), {
+    message: 'the shadow model must not already serve this policy',
+    path: ['shadow', 'model'],
   });

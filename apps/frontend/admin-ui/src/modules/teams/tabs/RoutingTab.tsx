@@ -23,6 +23,7 @@ const STRATEGIES: Record<RoutingStrategy, string> = {
   quality: 'Highest catalog tier first',
 };
 const ROUTE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const NONE = '__none__';
 
 export function RoutingTab({ teamId, canManage }: { teamId: string; canManage: boolean }) {
   const routing = useRouting(teamId);
@@ -239,6 +240,18 @@ function PolicyCard({
                 </li>
               ))}
             </ol>
+            {policy.shadow && (
+              <p className="flex flex-wrap items-center gap-2 rounded-lg border border-dashed border-border px-3 py-2 text-[13px]">
+                <Badge tone="info">shadow</Badge>
+                <span className="min-w-0 truncate">
+                  {policy.shadow.model}{' '}
+                  <span className="text-muted">· {policy.shadow.provider}</span>
+                </span>
+                <span className="text-muted">
+                  gets a copy of {policy.shadow.sample_pct}% of requests, never served
+                </span>
+              </p>
+            )}
           </div>
         )}
       </CardBody>
@@ -270,7 +283,8 @@ function PolicyEditor({
   const [route, setRoute] = useState(initialRoute ?? '');
   const [strategy, setStrategy] = useState<RoutingStrategy>(start?.strategy ?? 'cheapest');
   const [timeoutS, setTimeoutS] = useState(String((start?.timeout_ms ?? 60_000) / 1000));
-  const shadows = (start?.entries ?? []).filter((e) => e.role === 'shadow').length;
+  const [shadowModel, setShadowModel] = useState(start?.shadow?.model ?? NONE);
+  const [shadowPct, setShadowPct] = useState(String(start?.shadow?.sample_pct ?? 10));
   const [entries, setEntries] = useState<DraftEntry[]>(
     (start?.entries ?? [])
       .filter((e): e is typeof e & { role: 'primary' | 'fallback' } => e.role !== 'shadow')
@@ -299,7 +313,17 @@ function PolicyEditor({
       : !entries.some((e) => e.role === 'primary')
         ? 'At least one model must be a primary.'
         : null;
-  const invalid = Boolean(routeError || timeoutError || entriesError);
+  const shadowSpec = catalog.find((m) => m.id === shadowModel);
+  const pct = Number(shadowPct);
+  const shadowError =
+    shadowModel === NONE
+      ? null
+      : entries.some((e) => e.model === shadowModel)
+        ? 'Already serves this policy: pick another model to compare.'
+        : !Number.isInteger(pct) || pct < 1 || pct > 100
+          ? 'A whole number from 1 to 100.'
+          : null;
+  const invalid = Boolean(routeError || timeoutError || entriesError || shadowError);
 
   const move = (i: number, d: -1 | 1) =>
     setEntries((list) => {
@@ -313,7 +337,17 @@ function PolicyEditor({
     e.preventDefault();
     if (invalid) return;
     put.mutate(
-      { route: forRoute ? route : null, body: { strategy, timeout_ms: timeoutMs, entries } },
+      {
+        route: forRoute ? route : null,
+        body: {
+          strategy,
+          timeout_ms: timeoutMs,
+          entries,
+          shadow: shadowSpec
+            ? { provider: shadowSpec.provider, model: shadowSpec.id, sample_pct: pct }
+            : null,
+        },
+      },
       {
         onSuccess: () => {
           toast.success('Routing saved. Gateways apply it within seconds.');
@@ -356,12 +390,6 @@ function PolicyEditor({
       >
         <form id="policy-form" onSubmit={submit} className="flex flex-col gap-5">
           {put.error && <Callout tone="danger">{errorMessage(put.error)}</Callout>}
-          {shadows > 0 && (
-            <Callout tone="warning">
-              This policy has {shadows} shadow {shadows === 1 ? 'entry' : 'entries'}, which this
-              editor cannot keep: saving removes them.
-            </Callout>
-          )}
           {forRoute && isNew && (
             <Field
               label="Route"
@@ -496,6 +524,47 @@ function PolicyEditor({
               </div>
             )}
             {entriesError && <p className="mt-2 text-xs text-danger-foreground">{entriesError}</p>}
+          </div>
+          <div className="rounded-lg border border-border p-3">
+            <p className="text-[13px] font-medium">Shadow traffic</p>
+            <p className="mt-0.5 mb-3 text-xs text-muted">
+              After each answer, a sample of requests also goes to a candidate model. Its answer is
+              compared, never shown or executed, and its cost is the platform's, not this team's.
+            </p>
+            <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_8rem]">
+              <Field label="Candidate model">
+                {(p) => (
+                  <Select
+                    {...p}
+                    value={shadowModel}
+                    onValueChange={setShadowModel}
+                    options={[
+                      { value: NONE, label: 'None' },
+                      ...catalog
+                        .filter((m) => !entries.some((e) => e.model === m.id))
+                        .map((m) => ({
+                          value: m.id,
+                          label: m.id,
+                          hint: `${m.provider}${m.configured ? '' : ' · no key'}`,
+                        })),
+                    ]}
+                  />
+                )}
+              </Field>
+              {shadowModel !== NONE && (
+                <Field label="Sample %">
+                  {(p) => (
+                    <Input
+                      {...p}
+                      inputMode="numeric"
+                      value={shadowPct}
+                      onChange={(e) => setShadowPct(e.target.value.trim())}
+                    />
+                  )}
+                </Field>
+              )}
+            </div>
+            {shadowError && <p className="mt-2 text-xs text-danger-foreground">{shadowError}</p>}
           </div>
         </form>
       </DialogContent>

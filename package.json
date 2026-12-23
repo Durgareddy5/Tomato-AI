@@ -25,6 +25,8 @@
     "smoke:providers": "tsx --env-file-if-exists=.env scripts/smoke-providers.ts",
     "dev:key": "tsx --env-file-if-exists=.env scripts/create-dev-key.ts",
     "eval:team": "tsx --env-file-if-exists=.env scripts/create-eval-team.ts",
+    "loadtest:team": "tsx --env-file-if-exists=.env scripts/create-loadtest-team.ts",
+    "loadtest": "tsx --env-file-if-exists=.env scripts/load-test.ts",
     "refund:key": "tsx --env-file-if-exists=.env scripts/create-refund-agent-key.ts",
     "dev:gateway": "pnpm --filter @tomato/gateway dev",
     "dev:mock-llm": "pnpm --filter @tomato/mock-llm dev",

@@ -23,6 +23,7 @@ import { modelsRoutes } from './modules/models/models.routes';
 import { PiiController } from './modules/pii/pii.controller';
 import { piiRoutes } from './modules/pii/pii.routes';
 import type { PromptStore } from './prompts/prompt-store';
+import type { ShadowDispatcher } from './shadow/shadow-dispatcher';
 import type { PreviewSampler } from './tracing/preview-sampler';
 import { buildTraceEvent } from './tracing/trace-builder';
 import type { TraceSink } from './tracing/trace-publisher';
@@ -56,6 +57,8 @@ export interface GatewayDeps {
   embeddings?: EmbeddingService;
   /** The prompt registry's labels (§11.1); none = requests with `prompt` get 404. */
   prompts?: PromptStore;
+  /** Shadow traffic (§11.3); none = off. */
+  shadow?: ShadowDispatcher;
 }
 
 /**
@@ -124,6 +127,7 @@ export function createApp(deps: GatewayDeps): Express {
           ...(deps.embeddings && { embeddings: deps.embeddings }),
         },
         deps.prompts,
+        deps.shadow,
       ),
       auth,
       admission({

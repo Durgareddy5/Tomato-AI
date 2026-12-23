@@ -10,6 +10,7 @@ import type {
   Member,
   RoutingEntry,
   RoutingPolicy,
+  RoutingShadow,
   RoutingStrategy,
   Team,
   TeamDetail,
@@ -135,6 +136,7 @@ export interface RoutingBody {
   entries: Array<
     Pick<RoutingEntry, 'provider' | 'model' | 'weight'> & { role: 'primary' | 'fallback' }
   >;
+  shadow: RoutingShadow | null;
 }
 
 const routePath = (teamId: string, route: string | null) =>

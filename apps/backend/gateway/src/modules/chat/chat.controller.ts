@@ -26,6 +26,8 @@ import { cacheHeaders, cachedChunks, cachedCompletion } from './cached-answer';
 import { parseRoutingHeaders, type RoutingHeaderOptions } from './chat.headers';
 import type { ChatService, RepairResult, Served } from './chat.service';
 import { validateChatRequest } from './chat.validator';
+import type { Answer } from '../../shadow/agreement';
+import type { ShadowDispatcher } from '../../shadow/shadow-dispatcher';
 import { detectTruncation, StreamRecorder, toolArgumentsOf } from './truncation';
 
 /** The semantic cache and the embeddings it shares with the topic check (§8.3, §9). */
@@ -47,6 +49,8 @@ export class ChatController {
     private readonly cacheDeps: ChatCacheDeps = {},
     /** The prompt registry's labels (§11.1); none = requests with `prompt` get 404. */
     private readonly prompts?: PromptStore,
+    /** Shadow traffic (§11.3); none = off. */
+    private readonly shadow?: ShadowDispatcher,
   ) {}
 
   create = async (req: Request, res: Response): Promise<void> => {
@@ -204,6 +208,13 @@ export class ChatController {
         })
         .json(completion);
       ctx.timings.overhead = ctx.elapsed() - (ctx.timings.provider ?? 0);
+      this.offerShadow(req, upstream, served.spec, storePrompts, {
+        content: choice?.message.content ?? null,
+        toolCalls: (choice?.message.tool_calls ?? []).map((tc) => ({
+          name: tc.function.name,
+          arguments: tc.function.arguments,
+        })),
+      });
       return;
     }
 
@@ -304,6 +315,12 @@ export class ChatController {
       }
       if (storePrompts) setResponsePreview(ctx, recorder.text());
       await iterator.return?.(); // releases the upstream socket if we stopped early
+      if (finished && !ctx.outcome.streamFailed) {
+        this.offerShadow(req, upstream, spec, storePrompts, {
+          content: recorder.content() || null,
+          toolCalls: recorder.toolCalls(),
+        });
+      }
     }
   };
 
@@ -358,6 +375,41 @@ export class ChatController {
       }
     }
     writer.done();
+  }
+
+  /**
+   * Offers a served answer for shadow traffic (§11.3), after its response
+   * went out. Chaos tests and the eval route are never shadowed: one is a
+   * forced failure, the other already compares models.
+   */
+  private offerShadow(
+    req: Request,
+    upstream: ChatRequest,
+    spec: { provider: string; id: string },
+    storePrompts: boolean,
+    answer: Answer,
+  ): void {
+    const shadow = this.shadow;
+    const ctx = req.ctx;
+    const auth = req.auth;
+    if (!shadow || !auth || (ctx.outcome.chaos?.length ?? 0) > 0) return;
+    const route = ctx.outcome.route;
+    if (route === 'eval') return;
+    shadow.offer({
+      requestId: ctx.requestId,
+      teamId: auth.teamId,
+      route,
+      policy: this.service.policyFor(auth.teamId, route),
+      request: upstream,
+      served: {
+        provider: spec.provider,
+        model: spec.id,
+        latencyMs: ctx.timings.provider,
+        answer,
+        costInr: () => ctx.outcome.billing?.costInr,
+      },
+      keepPreviews: storePrompts,
+    });
   }
 
   /**

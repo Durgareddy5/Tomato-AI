@@ -34,23 +34,25 @@ export class RoutingService {
   }
 
   async put(input: RoutingPolicyInput, actor: string): Promise<RoutingPolicy> {
-    input.entries.forEach((e, i) => {
+    const check = (e: { provider: string; model: string }, at: string) => {
       const spec = ROUTABLE.get(e.model);
       if (!spec) {
         throw Errors.invalidRequest(
-          `entries.${i}.model: "${e.model}" is not a model the gateway can route to.`,
-          `entries.${i}.model`,
+          `${at}.model: "${e.model}" is not a model the gateway can route to.`,
+          `${at}.model`,
           'unknown_model',
         );
       }
       if (spec.provider !== e.provider) {
         throw Errors.invalidRequest(
-          `entries.${i}.provider: ${e.model} is served by ${spec.provider}.`,
-          `entries.${i}.provider`,
+          `${at}.provider: ${e.model} is served by ${spec.provider}.`,
+          `${at}.provider`,
           'provider_mismatch',
         );
       }
-    });
+    };
+    input.entries.forEach((e, i) => check(e, `entries.${i}`));
+    if (input.shadow) check(input.shadow, 'shadow');
     const policy = await withTransaction(this.pool, async (db) => {
       if (!(await teamsRepository.findById(db, input.teamId))) {
         throw Errors.notFound('Team not found.', 'team_not_found');

@@ -23,12 +23,14 @@ import { KeysTab } from './tabs/KeysTab';
 import { MembersTab } from './tabs/MembersTab';
 import { OverviewTab } from './tabs/OverviewTab';
 import { RoutingTab } from './tabs/RoutingTab';
+import { ShadowTab } from './tabs/ShadowTab';
 
 const TABS = [
   { value: 'overview', label: 'Overview' },
   { value: 'keys', label: 'API keys' },
   { value: 'budgets', label: 'Budgets' },
   { value: 'routing', label: 'Routing' },
+  { value: 'shadow', label: 'Shadow' },
   { value: 'guardrails', label: 'Guardrails' },
   { value: 'cache', label: 'Cache' },
   { value: 'members', label: 'Members' },
@@ -147,6 +149,9 @@ export function TeamDetailPage() {
         </TabsContent>
         <TabsContent value="routing">
           <RoutingTab teamId={teamId} canManage={canManage} />
+        </TabsContent>
+        <TabsContent value="shadow">
+          <ShadowTab teamId={teamId} />
         </TabsContent>
         <TabsContent value="guardrails">
           <GuardrailsTab teamId={teamId} canManage={canManage} />

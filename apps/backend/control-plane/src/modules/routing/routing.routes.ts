@@ -46,6 +46,7 @@ export function routingRoutes(routing: RoutingService, access: AccessGuards): Ro
         strategy: body.strategy,
         timeoutMs: body.timeout_ms,
         entries: body.entries,
+        shadow: body.shadow,
       },
       req.actor ?? 'unknown',
     );

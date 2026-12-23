@@ -845,7 +845,19 @@ Built in Phase 9: control-plane `modules/evals` (datasets, runs, the comparison)
 **Test suites with no LLM calls** (redaction, topic blocking, cache guard, schema repair, the eval pipeline itself against a policy-following mock model) always run in CI.
 
 ### 11.3 Shadow traffic
-- **Shadow traffic:** after the response is sent, a sample of requests is copied to a candidate model (with its own free-tier quota), under its own rate limit and dropped first when the system is under pressure. The report compares latency, cost, error rate and agreement (embedding similarity, or exact match for JSON).
+After a served answer, a sample of a policy's requests is copied to a **candidate model**, so a team can see how another model would have done on its real traffic before switching (Phase 12).
+
+| Aspect | Design |
+|---|---|
+| Configuration | Per routing policy (team default or a route): one `shadow` entry, `{provider, model, sample_pct}` in `PUT /api/teams/:id/routing[/:route]`, also set in the console's Routing tab. Stored as the policy's entry with role `shadow`, weight = sample % (migration 014: at most one per policy). The shadow model must not already serve the policy |
+| Switch | `ENABLE_SHADOW_TRAFFIC` (off by default); then each policy decides |
+| When | In the gateway, after the response is written (JSON) or the stream finished; never for chaos tests, the `eval` route, cache hits, failed or broken streams |
+| What is sent | Exactly what the served model got (guardrails applied: tokenized PII, never raw values), without streaming, output capped at `SHADOW_MAX_OUTPUT_TOKENS` when the client set no cap. Tool calls are **compared, never executed** |
+| Bounds (per gateway process) | `SHADOW_MAX_CONCURRENCY` (2) running, `SHADOW_MAX_QUEUE` (20) waiting, `SHADOW_PER_MINUTE` (30) started, `SHADOW_TIMEOUT_MS` (30 s) each. Anything over is **dropped, never delayed**: shadow traffic goes first under pressure |
+| Cost | The platform's: a `usage_ledger` row of kind `shadow` with no team and no key, same request id. It never touches the team's budget or RPM |
+| Agreement (0–1), computed locally | Tool calls: same tools with the same arguments (JSON key order ignored). JSON answers: share of leaf fields equal by path. Text: word overlap (Sørensen–Dice), case and punctuation ignored. No embedding call, so it never spends the quota the cache and topic check share |
+| Results | `platform.shadow_results`: served vs candidate model, latency, ₹, status/error, agreement and its kind; previews only when the team allows them (`store_prompts`), tokenized |
+| Report | `GET /api/teams/:id/shadow?window&route` (members): per route and candidate: calls, errors, agreement avg/p50, latency served vs candidate (avg, p95), ₹ served vs candidate; the 50 latest calls with links to the served trace. Console: team → Shadow tab |
 
 ---
 
@@ -1059,7 +1071,7 @@ Migration 011. Everything a result points at is immutable (the `forbid_mutation`
 | `eval_cases` | `id`, `dataset_version_id`, `position` (≥ 1), `name` (1–200), `input jsonb`, `expected jsonb` (objects), `scorer` (`exact_decision` · `json_field` · `expected_tools`); unique (version, position) | **Immutable** |
 | `eval_runs` | `id`, `team_id`, `prompt_id`, `dataset_version_id`, `prompt_version_ids uuid[]` (1–4), `models text[]` (1–4), `settings jsonb`, `status` (queued · running · succeeded · failed), `error`, `created_by`, `created_at`, `started_at`, `heartbeat_at`, `finished_at` | The queue: partial index on `created_at` where queued or running; claimed with `FOR UPDATE SKIP LOCKED`; a stale `heartbeat_at` = abandoned. CHECK: finished ⇔ `finished_at` set |
 | `eval_results` | `id`, `run_id`, `case_id`, `prompt_version_id`, `model`, `request_id` (the gateway's), `http_status`, `output jsonb`, `correct`, `valid_json`, `detail`, `error`, `latency_ms`, `prompt_tokens`, `completion_tokens`, `created_at`; unique (run, case, version, model); index (request_id) | **Immutable**; one row per cell (an idempotent resume). CHECK: scored or an error, never both. No `cost_inr` column: ₹ comes from the ledger through `request_id`, so it can never disagree with the bill |
-| `shadow_results` | `trace_id`, `candidate_model`, `output_preview`, `latency_ms`, `cost_inr`, `agreement` | §11.3 (not built yet) |
+| `shadow_results` | `request_id` (the served request), `team_id`, `route`, `policy_id`, served and candidate provider/model, latencies, ₹ of each, `status`, `error`, `agreement`, `agreement_kind`, previews | §11.3 (migration 014). Index `(team_id, created_at)` |
 | `feedback` | `trace_id`, `score`, `comment`, `created_at` | §19 (not built yet) |
 
 ### 13.5 `obs`: traces and metrics
@@ -1256,15 +1268,30 @@ These are covered by contract tests (§21).
 | Aspect | Design |
 |---|---|
 | Goal | 50 concurrent SSE streams; **gateway overhead p95 < 50 ms**, provider time excluded |
-| Tool and location | k6 on a **separate machine** (not the EC2 host), against the deployed gateway |
-| Instance | t3 instances are burstable and can be **CPU-throttled** under sustained load, which would distort p95. For the test window, either enable **t3 Unlimited** or use a compute-optimized instance (e.g. `c7i.large`). The README records which |
-| Upstream | Mock provider (separate container, real HTTP) **replaying recorded real Gemini and Groq streams** with realistic timing. Enabled only for a dedicated load-test team (§3, §6.7) |
-| Profile | Warm-up, then 50 constant virtual users for 3 minutes |
-| Scenarios | (a) cache off · (b) cache on, embedding mocked at its **measured** real latency · (c) tool-call streams |
-| Measured | Overhead p50/p95/p99 from the gateway's own timers (`overhead_ms` on every trace), client-side TTFT, error rate, gateway CPU and memory |
-| Pass/fail | k6 threshold: overhead p95 < 50 ms |
-| Reported in the README | Results table for each scenario, real embedding latency measured separately, environment, and the reproduction command |
-| Real-provider check | A short run of about 5 concurrent streams against real Gemini and Groq |
+| Tool | `scripts/load-test.ts` (`pnpm loadtest`): a Node script, no install, runs on any machine. Chosen over k6 so it runs anywhere the repo does |
+| Upstream | The mock provider (`pnpm dev:mock-llm`, real HTTP and SSE: 200 ms to the first token, then 20 ms per token), enabled on the gateway with `ENABLE_MOCK_PROVIDER=true`. The test measures the gateway, never a provider's free-tier quota |
+| Team | `loadtest` (`pnpm loadtest:team`): no budget, key RPM 100,000, key in `.env` as `LOADTEST_API_KEY` |
+| Profile | Warm-up (default 15 s, traced under another session and excluded), then N virtual users (default 50) in a closed loop for the duration (default 180 s); every request streams, `Cache-Control: no-cache, no-store` |
+| Scenarios | `--scenario plain` (text) · `--scenario tools` (a tool definition; the mock streams a tool call) |
+| Measured | **Overhead from the gateway's own timers**: `overhead_ms` on each trace (to the first byte for a stream: auth, limits, budget, guardrails, routing), read from Postgres after the run, once every request's trace has arrived. Client TTFT and total time beside it, status counts, throughput |
+| Pass/fail | Exit code 1 unless overhead p95 < 50 ms and no request failed; `--out results.json` keeps the report |
+
+**Measured (2026-12-23, Apple M3, 8 GB; gateway, Postgres, Redis, mock and trace worker on the same laptop; 50 streams, 20 s after a 5 s warm-up):**
+
+| Scenario | Requests | Failed | Overhead p50 | **p95** | p99 | Client TTFT p50 / p95 |
+|---|---|---|---|---|---|---|
+| plain | 1,250 | 0 | 6.1 ms | **13.6 ms** | 24.0 ms | 219 / 238 ms |
+| tools | 4,521 | 0 | 4.9 ms | **13.3 ms** | 19.9 ms | 220 / 245 ms |
+
+Every request's trace arrived (1,250/1,250). Client TTFT is the mock's 200 ms plus the overhead. The reproduction command:
+
+```
+pnpm dev:mock-llm & pnpm dev:trace-worker &
+ENABLE_MOCK_PROVIDER=true pnpm dev:gateway &
+pnpm loadtest:team && pnpm loadtest --vus 50 --duration 180
+```
+
+On EC2, t3 instances are burstable and can be CPU-throttled under sustained load; for a run there, enable t3 Unlimited or use a compute-optimized instance, and run the script from another machine.
 
 ---
 
@@ -1365,7 +1392,12 @@ Lets external AI agents interact with the platform through MCP tools.
   - The restore audit rides the trace event, so under the pressure that drops traces (§10.3) an audit row can be lost too; the restore itself is unaffected.
   - The JSON repair is skipped when the budget cannot cover it (`skipped_budget`); if a provider reports no usage for it, its tokens are estimated.
 - No Prometheus `/metrics` endpoint yet (future scope, §10.7): live metrics come from our dashboard and the analytics API.
-- The G2 load test uses the mock provider by design. The embedding latency (an opt-in stage) is reported separately.
+- The G2 load test uses the mock provider by design, and the measured run was on one laptop with every service on it (§17). The cache scenario with a mocked embedding is not in the script: embedding latency (an opt-in stage) is reported separately (§5.2).
+- **Shadow traffic:**
+  - Text agreement is word overlap: a good paraphrase scores lower than it deserves, so it ranks candidates, it does not grade one answer.
+  - Bounds are per gateway process, and calls over them are dropped, so a busy period is under-sampled.
+  - `shadow_results` has no retention job yet; at much larger volume it would follow the traces' daily partitions.
+  - Mock models cannot be set as a shadow through the API (a policy is real traffic); the end-to-end check used SQL.
 - **Budgets:**
   - A lowered output cap is chosen greedily: one request may take the largest cap that fits, leaving less for the requests behind it in the same moment.
   - When a fallback attempt replaces the reservation, the durable `usage_reservations` row takes the new amount; if the two reserve events of one request arrive in reverse order, the row keeps the older amount. It is an audit figure only: money is in the ledger, and the Redis amount, which enforces the limit, is always current.
@@ -1396,7 +1428,6 @@ Lets external AI agents interact with the platform through MCP tools.
   - No invitation or user-management screen: users and memberships come from the seed script or SQL; the Members tab is read-only.
   - The sign-in limiter is in memory, per control-plane process.
   - Breaker history is not kept (`provider_health_events` is not written yet): Providers shows the live state only.
-  - The routing editor edits primary and fallback entries; shadow entries are set through the API.
   - Partition maintenance (`obs.ensure_day_partitions`, `obs.drop_partitions_before`, once a day) locks a parent table while dashboard queries read it; on a rare lock-order cycle Postgres aborts one side (40P01): either the maintenance round, which retries next round, or one dashboard request (a 500). Fix: take the three parent locks with `NOWAIT` and retry, as the tests do (`lockTraceTables`).
 - **Client retries:** the gateway does not implement `Idempotency-Key` yet (§6.10 design, §13.7 key). A client whose SDK retries a timed-out call can cause a second provider call, charged twice. The refund agent limits the SDK to one retry, and its state-changing tools are idempotent per order, so a repeated call cannot move money twice.
 - **Refund agent:**

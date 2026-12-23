@@ -106,7 +106,13 @@ export const routingRepository = {
       policyId,
     ]);
     const values: unknown[] = [];
-    const tuples = input.entries.map((e, i) => {
+    const all = [
+      ...input.entries,
+      ...(input.shadow
+        ? [{ ...input.shadow, role: 'shadow' as const, weight: input.shadow.sample_pct }]
+        : []),
+    ];
+    const tuples = all.map((e, i) => {
       values.push(policyId, i, e.provider, e.model, e.role, e.weight);
       const b = i * 6;
       return `($${b + 1}, $${b + 2}, $${b + 3}, $${b + 4}, $${b + 5}, $${b + 6})`;

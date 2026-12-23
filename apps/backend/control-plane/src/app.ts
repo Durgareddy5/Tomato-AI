@@ -13,6 +13,7 @@ import { analyticsRoutes } from './modules/analytics/analytics.routes';
 import type { PipelineHealth } from './modules/analytics/pipeline-health';
 import type { ApiKeysService } from './modules/api-keys/api-keys.service';
 import { auditRoutes } from './modules/audit/audit.routes';
+import { shadowRoutes } from './modules/shadow/shadow.routes';
 import { authRoutes } from './modules/auth/auth.routes';
 import type { AdminSessionService } from './modules/auth/session.service';
 import { budgetsRoutes } from './modules/budgets/budgets.routes';
@@ -106,6 +107,7 @@ export function createApp(deps: ControlPlaneDeps): Express {
     app.use('/api', budgetsRoutes(c.budgets, access));
     app.use('/api', routingRoutes(c.routing, access));
     app.use('/api', auditRoutes(c.db, access));
+    app.use('/api', shadowRoutes(c.db, access));
     app.use(
       '/api',
       providersRoutes(

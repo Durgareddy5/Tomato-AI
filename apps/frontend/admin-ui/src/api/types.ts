@@ -98,7 +98,15 @@ export interface RoutingPolicy {
   strategy: RoutingStrategy;
   timeout_ms: number;
   updated_at: string;
+  /** Served models only (primary, fallback). */
   entries: RoutingEntry[];
+  /** Shadow traffic (§11.3): a copy of sample_pct% of requests goes to this model. */
+  shadow: RoutingShadow | null;
+}
+export interface RoutingShadow {
+  provider: string;
+  model: string;
+  sample_pct: number;
 }
 
 export interface ModelInfo {

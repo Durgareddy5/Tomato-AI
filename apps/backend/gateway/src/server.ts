@@ -27,6 +27,7 @@ const app = createApp({
   cache: container.cache,
   embeddings: container.embeddings,
   prompts: container.prompts,
+  ...(container.shadow && { shadow: container.shadow }),
   registry: container.registry,
   readinessChecks: container.readinessChecks,
   isShuttingDown: () => shuttingDown,

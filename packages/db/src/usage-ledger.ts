@@ -94,11 +94,25 @@ export async function writeUsageEvent(db: Queryable, event: UsageEvent): Promise
   }
 }
 
+/**
+ * The platform's charge for a shadow call (§11.3): kind `shadow`, no team
+ * and no key, so it never counts against a team's budget. Same request id
+ * as the served request; a repeat changes nothing.
+ */
+export async function writeShadowCharge(
+  db: Queryable,
+  requestId: string,
+  charge: UsageCharge,
+  at: Date,
+): Promise<void> {
+  await insertCharge(db, { requestId, teamId: null, keyId: null }, 'shadow', charge, at);
+}
+
 /** One ledger row; a second insert of the same (request, kind) changes nothing. */
 async function insertCharge(
   db: Queryable,
-  event: Extract<UsageEvent, { type: 'settle' }>,
-  kind: 'charge' | 'embedding',
+  event: { requestId: string; teamId: string | null; keyId: string | null },
+  kind: 'charge' | 'embedding' | 'shadow',
   c: UsageCharge,
   at: Date,
 ): Promise<void> {

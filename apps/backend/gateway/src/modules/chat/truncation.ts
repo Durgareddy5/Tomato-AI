@@ -49,6 +49,7 @@ export class StreamRecorder {
   private readonly parts: string[] = [];
   private readonly contentParts: string[] = [];
   private readonly toolArgs = new Map<number, string>();
+  private readonly toolNames = new Map<number, string>();
 
   record(chunk: ChatCompletionChunk): void {
     const delta = chunk.choices[0]?.delta;
@@ -58,7 +59,10 @@ export class StreamRecorder {
       this.contentParts.push(delta.content);
     }
     for (const tc of delta.tool_calls ?? []) {
-      if (tc.function?.name) this.parts.push(tc.function.name);
+      if (tc.function?.name) {
+        this.parts.push(tc.function.name);
+        this.toolNames.set(tc.index, (this.toolNames.get(tc.index) ?? '') + tc.function.name);
+      }
       if (tc.function?.arguments) {
         this.parts.push(tc.function.arguments);
         this.toolArgs.set(tc.index, (this.toolArgs.get(tc.index) ?? '') + tc.function.arguments);
@@ -77,5 +81,16 @@ export class StreamRecorder {
 
   toolArguments(): string[] {
     return [...this.toolArgs.values()];
+  }
+
+  /** Each tool call as streamed, in index order (shadow traffic compares them, §11.3). */
+  toolCalls(): Array<{ name: string; arguments: string }> {
+    const indexes = [...new Set([...this.toolNames.keys(), ...this.toolArgs.keys()])].sort(
+      (a, b) => a - b,
+    );
+    return indexes.map((i) => ({
+      name: this.toolNames.get(i) ?? '',
+      arguments: this.toolArgs.get(i) ?? '',
+    }));
   }
 }

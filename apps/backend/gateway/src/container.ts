@@ -36,6 +36,7 @@ import { PiiCipher } from './pii-vault/pii-cipher';
 import { PiiVault, RedisPiiVaultBackend } from './pii-vault/pii-vault';
 import { loadLabeledPrompts } from './prompts/prompt.repository';
 import { PromptStore } from './prompts/prompt-store';
+import { ShadowDispatcher } from './shadow/shadow-dispatcher';
 import { PreviewSampler } from './tracing/preview-sampler';
 import { RedisTracePublisher } from './tracing/trace-publisher';
 
@@ -156,6 +157,20 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
     logger,
     prompts,
   );
+  // Shadow traffic (§11.3): off unless enabled; then each policy decides.
+  const shadow = env.ENABLE_SHADOW_TRAFFIC
+    ? new ShadowDispatcher({
+        registry,
+        pricing,
+        db: pg,
+        logger,
+        maxConcurrency: env.SHADOW_MAX_CONCURRENCY,
+        maxQueue: env.SHADOW_MAX_QUEUE,
+        perMinute: env.SHADOW_PER_MINUTE,
+        timeoutMs: env.SHADOW_TIMEOUT_MS,
+        maxOutputTokens: env.SHADOW_MAX_OUTPUT_TOKENS,
+      })
+    : undefined;
   // One trace per chat request, published after the response (§10.3).
   const traces = new RedisTracePublisher(redis, { logger });
 
@@ -176,6 +191,7 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
     cache,
     embeddings,
     prompts,
+    shadow,
     /** Loads what must be in memory before the first request. */
     async start() {
       await policies.init();
@@ -202,6 +218,7 @@ export function createContainer(env: GatewayEnv, logger: Logger) {
       latency.stop();
       prompts.stop();
       await configSubscriber.close();
+      await shadow?.close(); // lets running shadow calls finish while the providers are open
       await registry.close();
       await traces.close(); // sends any buffered traces while Redis is still open
       await embedder?.close();

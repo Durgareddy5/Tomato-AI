@@ -37,6 +37,17 @@ export const gatewayEnvSchema = baseEnvSchema
     CACHE_READ_TIMEOUT_MS: z.coerce.number().int().min(10).max(5_000).default(250),
     /** Similarity to a blocked topic that blocks a request (§8.3). */
     TOPIC_SIMILARITY_THRESHOLD: z.coerce.number().min(0.5).max(1).default(0.8),
+    /**
+     * Shadow traffic (§11.3): copies a sample of a policy's requests to its
+     * shadow model after the response. Off unless set; each policy chooses
+     * its candidate and share. Bounded per gateway process, dropped first.
+     */
+    ENABLE_SHADOW_TRAFFIC: envFlag(false),
+    SHADOW_MAX_CONCURRENCY: z.coerce.number().int().min(1).max(50).default(2),
+    SHADOW_MAX_QUEUE: z.coerce.number().int().min(0).max(1_000).default(20),
+    SHADOW_PER_MINUTE: z.coerce.number().int().min(1).max(10_000).default(30),
+    SHADOW_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(30_000),
+    SHADOW_MAX_OUTPUT_TOKENS: z.coerce.number().int().min(16).max(32_768).default(1024),
     ENABLE_MOCK_PROVIDER: envFlag(false),
     MOCK_LLM_URL: z.url().default('http://127.0.0.1:8090/v1'),
     /** Honour X-Tomato-Chaos (§6.7). Off unless set; the evaluation deployment sets it. */
