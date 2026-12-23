@@ -48,6 +48,8 @@ export interface CreateTeamInput {
   /** Monthly ₹ limit; undefined = no limit. */
   budgetInr?: number | undefined;
   blockedTopics?: readonly string[] | undefined;
+  /** A first cache rule (§9.1); none = not cached until an admin adds one. */
+  cacheRule?: CacheRule | undefined;
 }
 
 export class TeamsService {
@@ -72,6 +74,7 @@ export class TeamsService {
         const team = await teamsRepository.insert(db, { id: newId(), name: input.name });
         await policiesRepository.ensureTeamPolicy(db, team.id);
         await policiesRepository.addBlockedTopics(db, team.id, input.blockedTopics ?? []);
+        if (input.cacheRule) await cachePolicyRepository.putRule(db, team.id, input.cacheRule);
         if (input.budgetInr !== undefined) {
           await budgetsRepository.upsert(db, {
             teamId: team.id,
@@ -90,6 +93,9 @@ export class TeamsService {
             name: team.name,
             budget_inr: input.budgetInr ?? null,
             blocked_topics: input.blockedTopics ?? [],
+            ...(input.cacheRule && {
+              cache_rule: { route: input.cacheRule.route, scope: input.cacheRule.scope },
+            }),
           },
         });
         const issued = await this.apiKeys.issueIn(db, { teamId: team.id, rpm: input.rpm }, actor);

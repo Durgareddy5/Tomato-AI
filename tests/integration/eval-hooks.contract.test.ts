@@ -204,6 +204,22 @@ describe.skipIf(!hasInfra)('Phase 2: eval hooks, admin API, instant revocation',
       expect(audit.rows.map((r) => r.action)).toEqual(['team.create', 'api_key.create']);
     });
 
+    it('turns the semantic cache on for every route, team scope, team defaults (§9.1)', async () => {
+      const res = await createEvalTeam({});
+      const teamId = res.headers.get('x-tomato-team-id');
+      const cache = (await (await admin(`/api/teams/${teamId}/cache`)).json()) as {
+        enabled: boolean;
+        rules: unknown[];
+      };
+      expect(cache.enabled).toBe(true);
+      expect(cache.rules).toEqual([{ route: '*', scope: 'team', threshold: null, ttl_s: null }]);
+      const audit = await pg.query(
+        `SELECT after FROM platform.audit_logs WHERE team_id = $1 AND action = 'team.create'`,
+        [teamId],
+      );
+      expect(audit.rows[0]?.after.cache_rule).toEqual({ route: '*', scope: 'team' });
+    });
+
     it('the gateway reads the budget limits with the key, exactly (Phase 4)', async () => {
       const res = await createEvalTeam({ budget_inr: 0.1 });
       const { api_key } = (await res.json()) as { api_key: string };

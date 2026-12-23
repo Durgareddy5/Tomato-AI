@@ -503,7 +503,7 @@ A plain "check, then charge afterwards" lets 20 simultaneous requests all pass t
 | Email | RFC-practical pattern (local part, labels, a 2–24 letter TLD); a sentence's full stop is not part of it |
 | Aadhaar | 12 digits starting 2–9, in groups of 4 with one consistent separator (or none), **and a valid Verhoeff checksum**; a 16-digit card number is not one |
 | PAN | `AAAAA9999A` in any case, with a valid holder type in the 4th position (P, C, H, F, A, T, B, L, J, G) |
-| Hindi (bonus, **not built**: design only) | Planned normalization before matching: Devanagari digits ०–९ → 0–9; **Hindi number words** (शून्य, एक, दो … नौ) → digits; mixed Devanagari and Latin digits. Context words in Hindi (फ़ोन, मोबाइल, नंबर, आधार, पैन) and **Hinglish** ("mera number", "mobile no", "aadhaar card"). A dedicated Hindi and Hinglish test set, with precision and recall reported honestly |
+| Hindi (bonus, **future scope**) | Not built in this submission. The plan: normalization before matching: Devanagari digits ०–९ → 0–9; **Hindi number words** (शून्य, एक, दो … नौ) → digits; mixed Devanagari and Latin digits. Context words in Hindi (फ़ोन, मोबाइल, नंबर, आधार, पैन) and **Hinglish** ("mera number", "mobile no", "aadhaar card"). A dedicated Hindi and Hinglish test set, with precision and recall reported honestly |
 
 Order IDs, amounts and dates are **not** PII and are never altered. Tests check this explicitly: a number glued to a word by `-` or `/` (`TMT-9876543210`, `ORD/…`) or after `#` is an identifier; after `₹`, `Rs`, `INR` or `$`, or with a decimal part, it is an amount. Overlapping matches go to the longer one (`9876543210@example.com` is one email). Every pattern is anchored by look-arounds and free of nested quantifiers, so a scan is linear in the text (tested on 200 KB hostile inputs). Code: `gateway/src/guardrails/pii/pii-detector.ts`, `verhoeff.ts`.
 
@@ -576,6 +576,8 @@ A team's rules live in `platform.cache_rules (team, route)`: the route's own rul
 | `team` | Shared across the team's requests | Delivery hours, menu FAQs, summarizing public text |
 | `user` | Shared only for the same end user (OpenAI `user` field, else `X-Tomato-User`, ≤ 256 characters). Without one, the request is not cached | The same user repeating a question |
 
+Teams created by `POST /api/eval/team` start with a `*` rule, `team` scope (§16); every other team starts with no rule.
+
 The route is the `X-Tomato-Route` header. A rule may set its own threshold and TTL; otherwise the team defaults apply (`team_policies.default_cache_threshold` 0.95, `default_cache_ttl_s` 3600). `team_policies.cache_enabled = false` switches the whole team off.
 
 Admin API (`requireAdmin`; every change in one transaction with its audit entry, then `team.updated` so every gateway re-reads the key records that carry the policy):
@@ -607,7 +609,7 @@ These checks are cheap (no I/O) and run **before** the exact-match lookup and **
 |---|---|
 | `not_enabled` · `team_disabled` | No rule opts the route in · the team switch is off |
 | `client_no_cache` | `Cache-Control: no-cache` or `no-store` |
-| `temperature` | `temperature` > 0.3, **or not sent** (OpenAI's default is 1: an answer meant to vary is not cached). Clients that want caching send `temperature` ≤ 0.3. (`n` > 1 is refused at validation.) |
+| `temperature` | `temperature` > 0.3: the client asked for an answer that varies. **Not sent** is cached: the team's rule (§9.1) is already its opt-in, and a team that wants variety sends a temperature. (`n` > 1 is refused at validation.) |
 | `tools` | Tools offered, `tool_choice`, or tool calls/results earlier in the conversation (agent decisions are never cached) |
 | `last_not_user` · `empty` · `too_long` | The last message is not the user's · nothing left after normalizing · more than 4 000 characters |
 | `no_user` | `user` scope without an end-user id |
@@ -1099,7 +1101,7 @@ Migration 011. Everything a result points at is immutable (the `forbid_mutation`
 | `eval_runs` | `id`, `team_id`, `prompt_id`, `dataset_version_id`, `prompt_version_ids uuid[]` (1–4), `models text[]` (1–4), `settings jsonb`, `status` (queued · running · succeeded · failed), `error`, `created_by`, `created_at`, `started_at`, `heartbeat_at`, `finished_at` | The queue: partial index on `created_at` where queued or running; claimed with `FOR UPDATE SKIP LOCKED`; a stale `heartbeat_at` = abandoned. CHECK: finished ⇔ `finished_at` set |
 | `eval_results` | `id`, `run_id`, `case_id`, `prompt_version_id`, `model`, `request_id` (the gateway's), `http_status`, `output jsonb`, `correct`, `valid_json`, `detail`, `error`, `latency_ms`, `prompt_tokens`, `completion_tokens`, `created_at`; unique (run, case, version, model); index (request_id) | **Immutable**; one row per cell (an idempotent resume). CHECK: scored or an error, never both. No `cost_inr` column: ₹ comes from the ledger through `request_id`, so it can never disagree with the bill |
 | `shadow_results` | `request_id` (the served request), `team_id`, `route`, `policy_id`, served and candidate provider/model, latencies, ₹ of each, `status`, `error`, `agreement`, `agreement_kind`, previews | §11.3 (migration 014). Index `(team_id, created_at)` |
-| `feedback` | `trace_id`, `score`, `comment`, `created_at` | §19 (not built yet) |
+| `feedback` | `trace_id`, `score`, `comment`, `created_at` | §19 (future scope) |
 
 ### 13.5 `obs`: traces and metrics
 Migration 006. Written only by the trace worker, from the `traces` stream.
@@ -1301,7 +1303,7 @@ Implementation notes (`apps/backend/control-plane/src/modules/eval-hooks`):
 
 | Endpoint | Contract |
 |---|---|
-| `POST /api/eval/team` | Body (all optional): `{"rpm": number, "budget_inr": number, "blocked_topics": string[]}` → `201 {"api_key": "tk_live_…"}`. `rpm` applies to the created key; `budget_inr` and `blocked_topics` apply to the team. Defaults: rpm 60, unlimited budget, no blocked topics. A default routing policy is attached, so `"model": "auto"` works immediately |
+| `POST /api/eval/team` | Body (all optional): `{"rpm": number, "budget_inr": number, "blocked_topics": string[]}` → `201 {"api_key": "tk_live_…"}`. `rpm` applies to the created key; `budget_inr` and `blocked_topics` apply to the team. Defaults: rpm 60, unlimited budget, no blocked topics. A default routing policy is attached, so `"model": "auto"` works immediately. The semantic cache is on for every route, shared across the team (a `*` rule with `team` scope, the default threshold 0.95 and TTL 1 h, §9.1), so the cache tests can see hits; every read-side skip and guard still applies |
 | `GET /api/eval/providers` | `200 {"providers": ["gemini", "groq"]}`: exactly the names `X-Tomato-Chaos` accepts. The mock provider is **never** listed |
 | `X-Tomato-Chaos` | See §6.7 |
 | Unknown model / `"auto"` | Routed by the team's policy (§6.1) |
@@ -1436,9 +1438,9 @@ The two write tools stay available locally (stdio), where the person running the
 
 ---
 
-## 19. A/B routing with online metrics (bonus, not built)
+## 19. A/B routing with online metrics (bonus, future scope)
 
-Design only: this bonus was not built, for time. Today a route has one model order (§6.1); shadow traffic (§11.3) compares a candidate model without serving its answers.
+**Not built in this submission; future scope** (also listed in the README). Today a route has one model order (§6.1), and shadow traffic (§11.3) compares a candidate model without serving its answers. The plan:
 
 - A route policy may define an **experiment** with weighted **arms**, e.g. `{A: gemini-flash 50%, B: llama-70b 50%}`.
 - **Sticky assignment:** `hash(experiment · session or user) mod 100`, so one conversation never switches model halfway.
@@ -1496,7 +1498,7 @@ Design only: this bonus was not built, for time. Today a route has one model ord
 - ₹ figures on the free tier are computed from list prices.
 - **Semantic cache:**
   - It *minimizes* wrong answers through opt-in rules, read-side skips, guards and write-time checks; it can't mathematically guarantee there are none. Personalization and entity detection are patterns (English, Hindi, Hinglish) and can miss unusual phrasings, which is why caching is off unless a route opts in.
-  - It is deliberately conservative, so it misses more than it could: any amount, date or ID in an answer blocks storing it (even a generic "delivery is free above ₹199"), a question with no `temperature` is not cached, and the word-swap guard also refuses some true paraphrases ("store" vs "shop"). A miss costs one provider call; a wrong hit costs a customer.
+  - It is deliberately conservative, so it misses more than it could: any amount, date or ID in an answer blocks storing it (even a generic "delivery is free above ₹199"), a question with `temperature` above 0.3 is not cached, and the word-swap guard also refuses some true paraphrases ("store" vs "shop"). A miss costs one provider call; a wrong hit costs a customer.
   - Word order alone is not a guard: "is A better than B" and "is B better than A" have the same content words, and are told apart only by the similarity threshold.
   - The semantic layer is an exact search per fingerprint; it is fast while a fingerprint holds up to a few thousand entries (§13.3).
   - A hit does not count toward the budget's reservation: it makes none, and its only charge (an embedding, if made) is settled after.
@@ -1507,7 +1509,7 @@ Design only: this bonus was not built, for time. Today a route has one model ord
   - Topic similarity is calibrated on one small set (§8.3); a threshold per team is not exposed yet.
 - **Guardrails:**
   - Topic blocking by meaning (§8.3) catches rephrasings the phrase check misses, but it is a similarity threshold, not a classifier: an adversarial rephrasing can still score below it, and when no embedding is available only phrases are checked.
-  - A phone number glued to a word without a separator rule (`Mob-9876543210`, `mob9876543210`) is not detected: the same shape as an order id, and precision was chosen over recall (§8.1). Hindi PII detection (Devanagari digits, Hindi number words) is not built (§8.1): such a number passes undetected.
+  - A phone number glued to a word without a separator rule (`Mob-9876543210`, `mob9876543210`) is not detected: the same shape as an order id, and precision was chosen over recall (§8.1). Hindi PII detection (Devanagari digits, Hindi number words) is future scope (§8.1): such a number passes undetected today.
   - `POST /v1/pii/restore` is authenticated and scoped but not rate-limited or metered.
   - JSON-schema `format` keywords are not checked, and a client schema's own `pattern` regexes run as given: a pathological pattern could stall a gateway process (production: a regex engine with linear time, such as RE2, or validation in a worker thread).
   - The restore audit rides the trace event, so under the pressure that drops traces (§10.3) an audit row can be lost too; the restore itself is unaffected.

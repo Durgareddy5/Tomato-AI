@@ -38,13 +38,24 @@ describe('cacheabilityOf', () => {
     });
   });
 
+  it('caches a request that sends no temperature (the team rule is the opt-in), or 0.3', () => {
+    expect(cacheabilityOf(req({ temperature: undefined }), input()).cacheable).toBe(true);
+    expect(cacheabilityOf(req({ temperature: 0.3 }), input()).cacheable).toBe(true);
+    // No rule: still never cached, whatever the temperature.
+    expect(
+      cacheabilityOf(
+        req({ temperature: undefined }),
+        input({ rule: { ...TEAM_RULE, scope: 'none' } }),
+      ),
+    ).toEqual({ cacheable: false, reason: 'not_enabled' });
+  });
+
   it.each<[string, Partial<ChatRequest>, Partial<CacheCheckInput>]>([
     ['not_enabled', {}, { rule: { ...TEAM_RULE, scope: 'none' } }],
     ['team_disabled', {}, { teamEnabled: false }],
     ['client_no_cache', {}, { clientOptOut: true }],
     ['temperature', { temperature: 0.7 }, {}],
-    // OpenAI's default temperature is 1: a request that sends none is not cached.
-    ['temperature', { temperature: undefined }, {}],
+    ['temperature', { temperature: 0.31 }, {}],
     [
       'tools',
       { tools: [{ type: 'function', function: { name: 'f', parameters: {} } }] } as never,

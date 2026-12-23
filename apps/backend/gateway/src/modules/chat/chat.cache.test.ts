@@ -197,10 +197,18 @@ describe('bypass and opt-outs (§9.3)', () => {
     });
   });
 
-  it('no temperature means 1 (OpenAI default): not cached', async () => {
+  it('no temperature: cached (the team rule is the opt-in); above 0.3: not cached', async () => {
     const { key } = team();
-    const r = await chat(key, Q, { temperature: undefined });
-    expect(r.trace.cache).toEqual({ decision: 'bypass', reason: 'temperature' });
+    const first = await chat(key, Q, { temperature: undefined });
+    expect(first.res.headers.get('x-tomato-cache')).toBe('miss');
+    const calls = providerCalls();
+    const second = await chat(key, Q, { temperature: undefined });
+    expect(providerCalls()).toBe(calls);
+    expect(second.trace.cache).toEqual({ decision: 'hit', layer: 'exact' });
+
+    const { key: k2 } = team();
+    const warm = await chat(k2, Q, { temperature: 0.7 });
+    expect(warm.trace.cache).toEqual({ decision: 'bypass', reason: 'temperature' });
   });
 
   it('Cache-Control: no-cache skips the lookup, no-store skips the write', async () => {

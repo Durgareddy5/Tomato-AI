@@ -8,7 +8,11 @@ import { contextSignalOf, isPersonal, normalizeQuery } from './text-signals';
  * Pure: these run before any lookup or embedding.
  */
 
-/** Above this temperature the answer is meant to vary: not cached (§9.3). */
+/**
+ * Above this temperature the answer is meant to vary: not cached (§9.3). A
+ * request that sends no temperature is cached: the team's rule is its
+ * opt-in, so the request does not have to opt in again.
+ */
 export const MAX_CACHE_TEMPERATURE = 0.3;
 /** Longer questions are not cached (and the column holds at most this). */
 export const MAX_QUERY_CHARS = 4000;
@@ -39,7 +43,8 @@ export function cacheabilityOf(req: ChatRequest, input: CacheCheckInput): Cachea
   if (input.rule.scope === 'none') return no('not_enabled');
   if (!input.teamEnabled) return no('team_disabled');
   if (input.clientOptOut) return no('client_no_cache');
-  if ((req.temperature ?? 1) > MAX_CACHE_TEMPERATURE) return no('temperature');
+  if (req.temperature !== undefined && req.temperature > MAX_CACHE_TEMPERATURE)
+    return no('temperature');
   if (req.tools?.length || req.tool_choice !== undefined) return no('tools');
   if (
     req.messages.some((m) => m.role === 'tool' || (m.role === 'assistant' && m.tool_calls?.length))
@@ -99,7 +104,7 @@ export interface CacheKeys {
  * The fingerprint (§9.2): team, scope, user, the requested model, the
  * routing and team policy versions, the prompt version, every message but
  * the last, and every parameter that changes the answer. Temperature (at
- * most 0.3 here), seed, the output cap and streaming do not: a finished
+ * most 0.3 here, or not sent), seed, the output cap and streaming do not: a finished
  * answer is the same answer, and a hit is refused to a smaller cap.
  */
 export function cacheKeysOf(req: ChatRequest, query: string, input: CacheKeyInput): CacheKeys {
