@@ -12,6 +12,36 @@ describe('classifyHttpError', () => {
     [400, 'This model maximum context length is 131072 tokens', 'context_length', false, false],
     [400, '{"error":{"code":"tool_use_failed"}}', 'model_output', true, false],
     [400, 'Unknown name "seed"', 'bad_request', false, false],
+    // Gemini's real bad-key answers (OpenAI-compatible endpoint, then native API).
+    [
+      400,
+      '{"error":{"code":400,"message":"Please pass a valid API key","status":"INVALID_ARGUMENT"}}',
+      'auth',
+      true,
+      false,
+    ],
+    [
+      400,
+      '{"error":{"code":400,"message":"Invalid Auth key.","status":"INVALID_ARGUMENT"}}',
+      'auth',
+      true,
+      false,
+    ],
+    [
+      400,
+      '{"error":{"message":"API key not valid.","details":[{"reason":"API_KEY_INVALID"}]}}',
+      'auth',
+      true,
+      false,
+    ],
+    // A client's ordinary invalid request is still bad_request.
+    [
+      400,
+      '{"error":{"message":"Invalid value at \'contents\'","status":"INVALID_ARGUMENT"}}',
+      'bad_request',
+      false,
+      false,
+    ],
   ] as const)('%i %s -> %s', (status, body, kind, retryable, breaker) => {
     const e = classifyHttpError('groq', status, body, '3');
     expect(e.kind).toBe(kind);

@@ -295,7 +295,7 @@ Each skipped model and its reason is recorded in `routing_reason` (for example `
 | 400 invalid request | No | **No** | Would fail everywhere and waste money; return 400 |
 | 400 context length exceeded | No | Only to a model with a **larger context window**; if none, return the 400 | Capability issue |
 | 404 model unavailable, malformed model output (e.g. Groq `tool_use_failed`) | No | Yes | That model's problem, not the request's |
-| 401/403 (our provider key) | No | Yes; **force-opens the breaker of every model of that provider** and logs an alert | Our configuration is broken for that provider |
+| 401/403 (our provider key), or a 400 that says the key is invalid (Gemini answers a bad key with `400 INVALID_ARGUMENT`: "Please pass a valid API key", "Invalid Auth key.") | No | Yes; **force-opens the breaker of every model of that provider** and logs an alert | Our configuration is broken for that provider, not the client's request |
 | Content filter / safety block | No | **No** | Return a policy error; never shop around for a provider that will allow it |
 
 **When no candidate served the request: 429 or 502.**
@@ -329,7 +329,7 @@ candidates = models matching (requested model | policy)
        context-length error → next candidate with a larger context
        429                  → cooldown; retry once only if Retry-After ≤ 1 s, else next candidate
        5xx / timeout        → breaker failure; retry once if under the retry budget, else next
-       401/403              → force-open the provider's models, alert, next candidate
+       401/403, bad-key 400 → force-open the provider's models, alert, next candidate
   → none left → every candidate rate limited? 429 providers_rate_limited + Retry-After
                 otherwise                   → 502 all_providers_failed (both with the attempt chain)
   → no candidate at all because no model supports the request → 400 no_capable_model
@@ -369,7 +369,7 @@ The customer never notices a fallback: they get a normal OpenAI-format response.
 ### 6.8 Circuit breaker
 One breaker **per model** (`provider/model`): free-tier limits and outages are per model (§6.9), so one overloaded Gemini model must not take the others down. The state lives in Redis, updated atomically by Lua scripts, so all gateway replicas share it.
 - CLOSED → OPEN when **5 consecutive failures**, or **≥ 50% failed with at least 10 requests in the last 30 s**. Only `5xx`, timeout and network errors count, including a stream that fails after it started. 429 sets a cooldown instead (§6.3); client 4xx errors and chaos failures never count.
-- 401/403 from a provider force-opens every model of that provider.
+- 401/403 from a provider (or Gemini's bad-key 400) force-opens every model of that provider.
 - OPEN → HALF-OPEN after a 30 s cooldown.
 - In HALF-OPEN, one probe request (lock taken with `SET NX`, `cb:{provider}:{model}:probe`). Success → CLOSED. Failure → OPEN, with the cooldown doubled (up to 5 minutes). A probe is never retried.
 - **If Redis is down**, each gateway falls back to its own in-memory breakers with the same rules (`ResilientHealthStore`). One shared test suite runs against both implementations, which proves the Lua matches the TypeScript.

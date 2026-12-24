@@ -100,6 +100,15 @@ export function classifyHttpError(
   else if (status === 404) kind = 'unavailable';
   else if (status === 408 || status === 504) kind = 'timeout';
   else if (status >= 500) kind = 'server';
+  // Gemini reports a bad API key as 400 INVALID_ARGUMENT, not 401: "Please pass
+  // a valid API key" (AIza keys), "Invalid Auth key." (AQ. keys), or
+  // API_KEY_INVALID (native API). The fault is our key, not the client's
+  // request, so it is auth: another provider can still answer.
+  else if (
+    status === 400 &&
+    /pass a valid api key|invalid auth key|api key not valid|api_key_invalid/.test(lower)
+  )
+    kind = 'auth';
   else if (
     /context[_ ]length|context window|too many tokens|maximum context|token limit/.test(lower)
   )
