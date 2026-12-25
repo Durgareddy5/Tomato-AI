@@ -9,7 +9,13 @@ import type { AdmitResult, BudgetStore } from './budget-store';
  * pass it, which keeps the Lua scripts and the TypeScript rules identical.
  * State is observed through the store's own methods and its usage events.
  */
-export const CONTRACT_T0 = Date.parse('2026-12-22T10:00:00Z');
+/**
+ * 10:00 IST today. Not a fixed date: the Redis store sets a real expiry on each
+ * key (end of its period + 1 day), and Redis deletes a key at once when that
+ * time is already past, so a fixed date breaks the Redis suite from two days
+ * later. Mid-morning keeps every clock step in a test inside one daily period.
+ */
+export const CONTRACT_T0 = budgetPeriods(Date.now()).daily.startsAtMs + 10 * 3_600_000;
 const periods = budgetPeriods(CONTRACT_T0);
 const RUPEE = 1_000_000n; // micro-INR
 
