@@ -1,7 +1,7 @@
 import type { ProviderName } from './types';
 
 /**
- * Every provider failure is classified into one of these kinds (§6.4). The
+ * Every provider failure is classified into one of these kinds (§6.3). The
  * kind, not the HTTP status, drives what the router does next.
  *
  * | kind           | try another provider? | counts toward breaker? |

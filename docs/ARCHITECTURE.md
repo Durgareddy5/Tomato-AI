@@ -123,7 +123,7 @@ eval-runner ──► gateway (evals are traced and costed like real traffic)
 | Frontend | React 19, Vite, TanStack Query, React Router, Tailwind, shadcn/ui, Recharts |
 | Tests | vitest; compatibility tests with the official `openai` SDK and LangChain `ChatOpenAI` |
 | Load test | k6 (50 concurrent SSE streams, run from a separate machine) |
-| Infra | Docker (multi-stage builds), Docker Compose, Caddy (TLS), AWS EC2 t3.medium, GitHub Actions CI |
+| Infra | Docker (multi-stage builds), Docker Compose, Caddy (TLS), AWS EC2 m7i-flex.large, GitHub Actions CI |
 
 **No LLM framework is used in the platform.** The gateway is itself the provider-abstraction layer, and every retry and every byte on the hot path must be ours to control and explain. Framework compatibility is shown in tests instead.
 
@@ -1200,9 +1200,9 @@ customers ──< sessions
 
 ## 15. Deployment and scaling
 
-**Where:** one EC2 `t3.medium` (2 vCPU, 4 GB, Ubuntu, 30 GB gp3, 2 GB swap) in `ap-south-1`, running Docker Compose. Ports 80 and 443 are open to the world, 22 only to the operator's IP.
+**Where:** one EC2 `m7i-flex.large` (2 vCPU, 8 GB, Ubuntu 24.04, 30 GB gp3, 2 GB swap) in `ap-south-1`, with an Elastic IP, running Docker Compose. The AWS Free plan allows only a few instance types; this is the one with enough memory for the whole stack (`t3.medium` is not on that list). Ports 80 and 443 are open to the world, 22 only to the operator's IP (`/32`).
 
-**What runs** (`infra/docker-compose.prod.yml`, project `tomato-prod`). Every container has a memory limit that fits the 4 GB server, a log size cap and `restart: unless-stopped`:
+**What runs** (`infra/docker-compose.prod.yml`, project `tomato-prod`). Every container has a memory limit (together they fit in 4 GB, so the 8 GB server keeps headroom), a log size cap and `restart: unless-stopped`:
 
 | Container | From | Notes |
 |---|---|---|
@@ -1244,7 +1244,7 @@ The chat gets its own hostname because both the control plane and the refund age
 
 The setup steps run in a one-off `tools` container (same image, the `tools` profile) on the Compose network, so the database is never exposed to the host. `scripts/prod.sh` wraps `docker compose` for day-to-day use: `./scripts/prod.sh ps`, `logs -f gateway`, `restart control-plane`.
 
-**Verified** with the production stack (Caddy on HTTPS):
+**Verified** with the production stack (Caddy on HTTPS), locally and then on the live server:
 - From a fresh database: `/api/eval/team` → key; `/api/eval/providers`.
 - Gateway calls through Caddy: plain, streamed (chunks arrive over time, not at the end), chaos failover (`fail-provider=groq` → Gemini, `X-Tomato-Fallback: true`), a blocked topic.
 - Requests spread over both gateway replicas.
@@ -1252,11 +1252,26 @@ The setup steps run in a one-off `tools` container (same image, the `tools` prof
 - `tomato_refund` denied on `platform.teams`.
 - Both UIs render in Chrome with no CSP violations; `caddy validate`.
 - A second `deploy.sh` run keeps the keys and data.
+- **Live** (`tomato.13.204.197.11.sslip.io`, `chat.13.204.197.11.sslip.io`): Let's Encrypt certificates for both names; HTTP → HTTPS 308; the security headers; eval hooks; plain and streamed calls; chaos failover in both directions; a blocked topic; the rpm limit (the 6th request in a minute gets 429); 401 without a key or token on the gateway, the chat API and `/mcp`; console and chat sign-in in a browser; `/mcp` lists the 9 read tools.
+- **Found live:** the server's Gemini key had been pasted wrong. Gemini answers a bad key with `400 INVALID_ARGUMENT`, which was classified as the client's fault, so the request stopped instead of failing over. It is now classified as `auth` (§6.3) and fails over to Groq.
+
+**Updating:** commit and push, then on the server `git pull && ./scripts/deploy.sh`. Only containers whose image or settings changed are recreated; data, keys and certificates stay. Rollback: `git checkout <previous commit> && ./scripts/deploy.sh`. Deploys are manual on purpose: a person decides when the evaluated server changes. The automated version is a CI job that, after the checks pass on `main`, runs the same command on the server through AWS Systems Manager (no SSH key in CI), or builds images once and pushes them to ECR so the server only pulls.
+
+**Operating notes:**
+- The SSH rule allows one IP. A home connection's IP changes from time to time; then SSH times out while the site keeps working. Fix: put the new IP (`curl https://checkip.amazonaws.com`) in the security group's SSH rule, typed as `x.x.x.x/32`.
+- Run `deploy.sh` inside `tmux`, so a dropped connection doesn't stop it halfway.
 
 **Cost** (`ap-south-1`, on-demand):
-- t3.medium ≈ $0.045/h, EBS ≈ $0.09/day, public IPv4 $0.005/h: about **$1.30 a day**.
-- The instance uses **Standard** CPU credits, so a CPU spike slows it down instead of billing extra.
-- An AWS Budgets alert watches the credit.
+| Item | Price | Per day |
+|---|---|---|
+| `m7i-flex.large` (Linux) | $0.10075/h | $2.42 |
+| 30 GB gp3 | ≈ $0.09 per GB-month | $0.09 |
+| Public IPv4 (the Elastic IP) | $0.005/h | $0.12 |
+| **Total** | | **≈ $2.63** |
+
+- About **38 days** on $100 of credit, the worst case, with the server on all the time.
+- Not a burstable `t` instance, so there are no CPU credits and no "unlimited mode" charges.
+- An AWS Budgets alert (`tomato-monthly`, $20) watches the spend. On the Free plan the account closes when the credit runs out unless it is upgraded, so the budget alert matters.
 
 **Path to production:**
 - ECS behind an ALB; RDS with a role per service (§13.2); ElastiCache; KMS for `PII_VAULT_KEY`; ClickHouse for traces.
@@ -1357,7 +1372,7 @@ ENABLE_MOCK_PROVIDER=true pnpm dev:gateway &
 pnpm loadtest:team && pnpm loadtest --vus 50 --duration 180
 ```
 
-On EC2, t3 instances are burstable and can be CPU-throttled under sustained load; for a run there, enable t3 Unlimited or use a compute-optimized instance, and run the script from another machine.
+The numbers above are from the laptop. The production stack has no mock provider (`ENABLE_MOCK_PROVIDER=false`), so the live server is not load-tested: 50 streams there would be 50 real free-tier provider calls.
 
 ---
 

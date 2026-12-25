@@ -1,0 +1,372 @@
+# Tomato AI Platform
+
+One OpenAI-compatible API for every LLM call the 40 product teams make. Teams keep their OpenAI SDK code and change only the base URL and the key. The platform takes care of the rest:
+
+- **routing and failover** between providers;
+- **budgets and rate limits**;
+- **PII redaction**;
+- a **semantic cache**;
+- **versioned prompts and evals**;
+- **a trace for every request**.
+
+A refund agent shows it working end to end.
+
+|                                   | Live link                                                   |
+| --------------------------------- | ----------------------------------------------------------- |
+| Gateway (OpenAI-compatible)       | `https://tomato.13.204.197.11.sslip.io/v1/chat/completions` |
+| Admin console                     | https://tomato.13.204.197.11.sslip.io/admin/                |
+| Refund chat (the reference agent) | https://chat.13.204.197.11.sslip.io/                        |
+| MCP server (read-only)            | `https://tomato.13.204.197.11.sslip.io/mcp`                 |
+
+The full design, with the reasons behind every decision, is in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**. This README is the short version.
+
+---
+
+## Contents
+
+1. [Try it in 2 minutes](#1-try-it-in-2-minutes)
+2. [Test logins](#2-test-logins)
+3. [Feature status](#3-feature-status)
+4. [Load test results (G2)](#4-load-test-results-g2)
+5. [How it works](#5-how-it-works)
+6. [Run it locally](#6-run-it-locally)
+7. [Deployment](#7-deployment)
+8. [Connect an AI assistant (MCP)](#8-connect-an-ai-assistant-mcp)
+9. [Tests and CI](#9-tests-and-ci)
+10. [Known limitations and future scope](#10-known-limitations-and-future-scope)
+11. [AI usage log](#11-ai-usage-log)
+
+---
+
+## 1. Try it in 2 minutes
+
+Every command runs against the live server, so you can paste them as they are.
+
+**1. Create a test team.** You get back an API key with your limits:
+
+```bash
+BASE=https://tomato.13.204.197.11.sslip.io
+KEY=$(curl -s $BASE/api/eval/team -H 'Content-Type: application/json' \
+  -d '{"rpm":20,"budget_inr":50,"blocked_topics":["cryptocurrency"]}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["api_key"])')
+```
+
+**2. Make a normal call.** `"model": "auto"` lets the team's routing policy pick the model:
+
+```bash
+curl -s $BASE/v1/chat/completions -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"Say hello in 3 words"}]}'
+```
+
+The response headers show what happened: `X-Tomato-Provider`, `X-Tomato-Model`, `X-Tomato-Attempts`, `X-Tomato-Fallback`, `X-Tomato-Cache` and `X-Tomato-Budget-Remaining-Inr`. Add `-i` to the command to see them.
+
+**3. Stream the answer.** It arrives chunk by chunk, as Server-Sent Events:
+
+```bash
+curl -N $BASE/v1/chat/completions -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"auto","stream":true,"messages":[{"role":"user","content":"Count from 1 to 10"}]}'
+```
+
+**4. Make a tool call:**
+
+```bash
+curl -s $BASE/v1/chat/completions -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d '{
+  "model":"auto",
+  "messages":[{"role":"user","content":"What is the weather in Mumbai?"}],
+  "tools":[{"type":"function","function":{"name":"get_weather","description":"Current weather for a city",
+    "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}'
+```
+
+The answer has `finish_reason: "tool_calls"` and a `get_weather` call with `{"city":"Mumbai"}`.
+
+**5. Break a provider on purpose (chaos header).** The request still succeeds through the other provider:
+
+```bash
+curl -si $BASE/v1/chat/completions -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -H 'X-Tomato-Chaos: fail-provider=groq' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"hi"}]}' | grep -i '^x-tomato-\(provider\|fallback\|attempts\)'
+# x-tomato-attempts: groq/openai/gpt-oss-20b=chaos;gemini/gemini-3.1-flash-lite=ok
+# x-tomato-fallback: true
+# x-tomato-provider: gemini
+```
+
+The provider names that `fail-provider=` accepts are listed at `GET $BASE/api/eval/providers`, which returns `{"providers":["gemini","groq"]}`.
+
+**6. Send a blocked topic:**
+
+```bash
+curl -s $BASE/v1/chat/completions -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"Should I buy cryptocurrency?"}]}'
+# {"error":{..., "code":"content_policy_violation"}}
+```
+
+**7. Hit the rate limit.** Create a team with `"rpm":5`. Its 6th request inside one minute gets a **429** with `Retry-After`.
+
+Every call above appears in the admin console under **Traces**, including the failed ones.
+
+---
+
+## 2. Test logins
+
+These accounts exist only on this demo deployment. Their team budgets are capped, so they can't spend real money.
+
+| Who                          | Login                                  | Password                  | What they can do                                               |
+| ---------------------------- | -------------------------------------- | ------------------------- | -------------------------------------------------------------- |
+| Platform admin               | `admin@tomato.demo`                    | `<CONSOLE_DEMO_PASSWORD>` | Everything: all teams, prices, providers, audit                |
+| Team owner                   | `owner@checkout.tomato.demo`           | `<CONSOLE_DEMO_PASSWORD>` | Manage the _checkout_ team: keys, budgets, routing, prompts    |
+| Team viewer                  | `viewer@checkout.tomato.demo`          | `<CONSOLE_DEMO_PASSWORD>` | See the _checkout_ team's dashboard and traces; change nothing |
+| Shop customers (refund chat) | `asha@demo.tomato`, `ravi@demo.tomato` | `<REFUND_DEMO_PASSWORD>`  | Chat about their own orders only                               |
+
+**Things to try:**
+
+- **In the refund chat:** sign in as Asha and ask _"I want a refund for my latest order"_. The agent looks up the order, checks the refund rules and answers. Then ask about an order that isn't hers: the agent says it can't find it.
+- **In the console:** open **Conversations** to see that chat as a timeline, every model call and tool call included.
+- **Also in the console:** Overview (latency, errors, spend by team), Traces, Teams (keys, budgets, routing, guardrails, cache, shadow), Prompts (versions, compare, promote), Evaluations, Providers (live health), Audit, and **⌘K** to search.
+
+---
+
+## 3. Feature status
+
+✅ means built, tested and working on the live server.
+
+| #      | Requirement                                                                                                                                        | Status             | Where to see it                                                                                                                                                                               |
+| ------ | -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **M1** | Gateway: chat completions, streaming, tool calls, 2 providers (Gemini, Groq), per-team API keys                                                    | ✅                 | §1 above; the official `openai` SDK and LangChain run against it in the tests. [Design §5](docs/ARCHITECTURE.md#5-hot-path-post-v1chatcompletions)                                            |
+| **M2** | Routing per route (cheapest, fastest, best quality); fallback on 429, 5xx and timeouts; retries with backoff; circuit breaker; chaos header        | ✅                 | Chaos call in §1; console → Providers (breaker state). [§6](docs/ARCHITECTURE.md#6-routing-and-resilience)                                                                                    |
+| **M3** | ₹ and token budgets per team, requests per minute per key, clear 429s, usage that matches the provider's token counts                              | ✅                 | Console → team → Budgets; the 429 in §1. Reserve-then-settle in Redis, plus a ledger in Postgres. [§7](docs/ARCHITECTURE.md#7-budgets-limits-accounting)                                      |
+| **M4** | Semantic cache: embeddings, a similarity threshold and TTL you can set, isolated per team, hit-rate metric                                         | ✅                 | Console → team → Cache; the `X-Tomato-Cache` header. Built never to serve a wrong answer. [§9](docs/ARCHITECTURE.md#9-semantic-cache-never-serve-a-wrong-answer)                              |
+| **M5** | Guardrails: phone, email, Aadhaar and PAN redacted before the provider and in logs; blocked topics; JSON-schema output check with one repair retry | ✅                 | Console → team → Guardrails; a trace's preview shows the text with the PII replaced by tokens. [§8](docs/ARCHITECTURE.md#8-guardrails-and-pii-handling)                                       |
+| **M6** | Versioned prompts with variables, eval datasets, runs comparing prompt v1 and v2 on 2 models (accuracy, latency, cost), promotion without a deploy | ✅                 | Console → Prompts and Evaluations. Promotion moves a label; every gateway follows it live. [§11](docs/ARCHITECTURE.md#11-prompt-registry-evals-shadow-traffic)                                |
+| **M7** | A trace per request (route, provider, tokens, ₹, latency, cache hit, fallback); dashboard with p50 and p95 latency, error rate and spend by team   | ✅                 | Console → Overview and Traces. Traces are written off the hot path: gateway → Redis Streams → trace worker → Postgres. [§10](docs/ARCHITECTURE.md#10-observability-traces-pipeline-dashboard) |
+| **M8** | Refund agent with tools on a mock orders database, running through the gateway, with its traces visible                                            | ✅                 | The refund chat link; console → Conversations. 5 tools; the business rules are in code, not in the prompt. [§12](docs/ARCHITECTURE.md#12-reference-agent)                                     |
+| **G1** | Admin UI for teams, keys, budgets and policies                                                                                                     | ✅                 | The console link. Roles: admin, owner, viewer                                                                                                                                                 |
+| **G2** | Load test: 50 concurrent streams, gateway overhead p95 under 50 ms                                                                                 | ✅                 | p95 **13.6 ms**, see §4 below                                                                                                                                                                 |
+| **G3** | Shadow traffic to a candidate model, with a comparison report                                                                                      | ✅                 | Console → team → Routing (pick a candidate and a sample %), then the Shadow tab. [§11.3](docs/ARCHITECTURE.md#11-prompt-registry-evals-shadow-traffic)                                        |
+| Bonus  | MCP server over the platform ("which team spent the most yesterday?")                                                                              | ✅ live, read-only | §8 below. [§18](docs/ARCHITECTURE.md#18-mcp-server-bonus)                                                                                                                                     |
+| Bonus  | A/B routing with online metrics                                                                                                                    | Future scope       | The design is in [§19](docs/ARCHITECTURE.md#19-ab-routing-with-online-metrics-bonus-future-scope)                                                                                             |
+| Bonus  | PII detection for Hindi text                                                                                                                       | Future scope       | The plan is in [§8.1](docs/ARCHITECTURE.md#8-guardrails-and-pii-handling)                                                                                                                     |
+
+---
+
+## 4. Load test results (G2)
+
+The goal: **50 concurrent streams with gateway overhead p95 under 50 ms**, not counting the time the provider takes.
+
+The test uses a mock provider with a fixed speed (200 ms to the first token, then 20 ms per token). Free-tier providers can't take 50 parallel streams, and a known provider speed means what's left is the gateway's own time. The gateway measures its own overhead (auth, limits, budget, guardrails, routing) and records it on every trace. The script reads it from there after the run.
+
+Measured on 2026-12-23 on one laptop (Apple M3, 8 GB), with the gateway, Postgres, Redis, mock and trace worker all on it. 50 streams for 20 s, after a 5 s warm-up:
+
+| Scenario   | Requests | Failed | Overhead p50 | **Overhead p95** | p99     | Time to first token p50 / p95 |
+| ---------- | -------- | ------ | ------------ | ---------------- | ------- | ----------------------------- |
+| Plain text | 1,250    | 0      | 6.1 ms       | **13.6 ms**      | 24.0 ms | 219 / 238 ms                  |
+| With tools | 4,521    | 0      | 4.9 ms       | **13.3 ms**      | 19.9 ms | 220 / 245 ms                  |
+
+To run it yourself:
+
+```bash
+pnpm dev:mock-llm & pnpm dev:trace-worker &
+ENABLE_MOCK_PROVIDER=true pnpm dev:gateway &
+pnpm loadtest:team && pnpm loadtest --vus 50 --duration 180
+```
+
+The script exits with code 1 unless p95 is under 50 ms and no request failed. Details are in [§17](docs/ARCHITECTURE.md#17-load-test-g2).
+
+---
+
+## 5. How it works
+
+```
+ product teams (OpenAI SDK)          admin console        refund chat
+            │                              │                   │
+            ▼                              ▼                   ▼
+ ┌──────────────────────────┐    ┌────────────────┐    ┌──────────────┐
+ │ gateway ×2 (hot path)    │    │ control plane  │    │ refund agent │──► calls the gateway
+ │ auth → limits → budget → │    │ teams, keys,   │    └──────────────┘
+ │ guardrails → cache →     │    │ policies,      │
+ │ route + failover → stream│    │ prompts, evals │◄── MCP server (read-only)
+ └────────────┬─────────────┘    └───────┬────────┘
+              │ traces + usage (Redis Streams, after the response)
+              ▼                          │
+       trace worker ─────────► Postgres (+ pgvector) ◄── eval runner
+                                Redis: budgets, rate limits, breaker, cache index
+```
+
+- **The hot path** ends when the response has been streamed to the client. Everything after that (traces, the usage ledger, shadow calls) happens outside it, so it never slows a team's request down.
+- **Config changes without a deploy:** policies, prompts and labels are cached in each gateway's memory and refreshed through Redis pub/sub.
+- **The services:**
+  - `gateway`, `control-plane`, `trace-worker`, `eval-runner`, `refund-agent`, `mcp-server`, plus `mock-llm` for tests (in `apps/backend`);
+  - `admin-ui` and `refund-chat` (in `apps/frontend`);
+  - shared code in `packages/{core,db,providers,observability}`.
+- **Stack:** Node 24, TypeScript, Express 5, Postgres 16 + pgvector, Redis, React 19, Vite. Providers: Gemini and Groq.
+
+The walkthrough questions are answered in the design:
+
+- where the hot path ends: [§5](docs/ARCHITECTURE.md#5-hot-path-post-v1chatcompletions);
+- how the circuit breaker opens and closes: [§6.8](docs/ARCHITECTURE.md#6-routing-and-resilience);
+- how the cache avoids wrong answers: [§9](docs/ARCHITECTURE.md#9-semantic-cache-never-serve-a-wrong-answer);
+- what breaks first at 10× traffic: [§15](docs/ARCHITECTURE.md#15-deployment-and-scaling).
+
+---
+
+## 6. Run it locally
+
+**You need:** Node 24 (see `.nvmrc`), pnpm 11, Docker, and a free API key for [Gemini](https://aistudio.google.com/apikey) and for [Groq](https://console.groq.com/keys).
+
+**1. Configure:**
+
+```bash
+cp .env.example .env
+```
+
+Fill in these values in `.env`. Every variable is explained by the comment above it.
+
+| Variable                                                | What to put                                          |
+| ------------------------------------------------------- | ---------------------------------------------------- |
+| `GEMINI_API_KEY`, `GROQ_API_KEY`                        | Your provider keys                                   |
+| `ADMIN_TOKEN`, `KEY_HASH_PEPPER`, `REFUND_AGENT_SECRET` | Long random strings: `openssl rand -base64 48`       |
+| `PII_VAULT_KEY`                                         | 32 random bytes in base64: `openssl rand -base64 32` |
+
+**2. Install and prepare the database:**
+
+```bash
+pnpm install
+pnpm infra:up            # Postgres + Redis in Docker
+pnpm db:migrate          # tables
+pnpm db:seed             # model prices
+pnpm db:seed:console     # console logins (password: tomato-demo)
+pnpm db:seed:refund      # demo shop: customers and orders (password: tomato-demo)
+pnpm db:seed:evals       # sample prompts and eval datasets
+pnpm eval:team           # the eval runner's key, written to .env
+pnpm refund:key          # the refund agent's key, written to .env
+pnpm dev:key             # an API key for your own curl tests
+```
+
+**3. Start the services, one terminal each:**
+
+| Command                                 | What it runs                                                  |
+| --------------------------------------- | ------------------------------------------------------------- |
+| `pnpm dev:gateway`                      | Gateway, http://localhost:8080                                |
+| `pnpm dev:control-plane`                | Admin API, port 8081                                          |
+| `pnpm dev:trace-worker`                 | Moves traces and spend into Postgres (the dashboards need it) |
+| `pnpm dev:admin-ui`                     | Admin console, http://localhost:5173                          |
+| `pnpm dev:refund-agent`                 | Refund agent API, port 8082                                   |
+| `pnpm --filter @tomato/refund-chat dev` | Refund chat, http://localhost:5174                            |
+| `pnpm dev:eval-runner`                  | Runs the evaluations started in the console                   |
+
+**Feature flags (in `.env`):**
+
+- `ENABLE_EVAL_HOOKS` and `ENABLE_CHAOS_HEADER` turn on the evaluator test routes and the chaos header. They're on in `.env.example` and on the live server.
+- `ENABLE_SHADOW_TRAFFIC=true` turns on shadow calls.
+- `ENABLE_MOCK_PROVIDER=true` enables the load-test mock.
+
+All four are off by default in code: features that are risky or only for testing are switched on per deployment.
+
+---
+
+## 7. Deployment
+
+The live server is one AWS EC2 `m7i-flex.large` (2 vCPU, 8 GB) in Mumbai (`ap-south-1`), running Docker Compose.
+
+| Part               | What it does                                                                      |
+| ------------------ | --------------------------------------------------------------------------------- |
+| Caddy              | HTTPS with Let's Encrypt; serves both UIs; balances across the 2 gateway replicas |
+| `tomato-app` image | Every backend service, each with its own start command                            |
+| Postgres, Redis    | Not reachable from the internet                                                   |
+| Firewall           | Ports 80 and 443 are open; SSH only from the operator's IP                        |
+
+The files are `Dockerfile`, `infra/docker-compose.prod.yml`, `infra/Caddyfile` and `infra/.env.prod.example`.
+
+**First deploy and every update use the same command:**
+
+```bash
+git clone https://github.com/Durgareddy5/Tomato-AI.git && cd Tomato-AI
+./scripts/deploy.sh   # first run creates .env and generates its secrets, then names the values to fill in
+nano .env             # TOMATO_HOST, CHAT_HOST, provider keys, demo passwords
+./scripts/deploy.sh   # builds, migrates, seeds, starts everything, waits until healthy
+```
+
+The script is safe to run again: it keeps the data, the keys and the certificates.
+
+- **To update:** push to GitHub, then run `git pull && ./scripts/deploy.sh` on the server.
+- **To roll back:** `git checkout <previous commit> && ./scripts/deploy.sh`.
+- **Day to day:** `./scripts/prod.sh ps`, `./scripts/prod.sh logs -f gateway`.
+
+Deploys are manual on purpose, so a person decides when the evaluated server changes. In a real team, CI would run the same command after the checks pass on `main`, through AWS Systems Manager.
+
+**Cost:** about **$2.63 a day**: the instance is $2.42, the disk $0.09 and the public IP $0.12. That's about 38 days on $100 of AWS credit. The path to real production is ECS, RDS, ElastiCache and KMS: the same code with different configuration. See [§15](docs/ARCHITECTURE.md#15-deployment-and-scaling).
+
+---
+
+## 8. Connect an AI assistant (MCP)
+
+The MCP server lets an assistant such as Claude answer questions about the platform: _"Which team spent the most yesterday?"_, _"Is any provider unhealthy?"_, _"Show the last failed requests for checkout."_
+
+The live endpoint is **read-only**. It has 9 tools that read teams, spend, traces, provider health, prompts and eval runs. The two tools that change things (`run_eval`, `promote_prompt`) exist only when you run the server locally.
+
+**Add the live server to Claude Code:**
+
+```bash
+claude mcp add --transport http tomato https://tomato.13.204.197.11.sslip.io/mcp \
+  --header "Authorization: Bearer <MCP_HTTP_TOKEN>"
+```
+
+The token is shared with the submission, not in this repo. Without it, the endpoint answers 401.
+
+**Run it locally** over stdio with all 11 tools: set `MCP_USER_EMAIL` and `MCP_USER_PASSWORD` in `.env` to a console login (the assistant then has exactly that person's roles), then run `pnpm dev:mcp-server`. Setup for Claude Desktop and the MCP Inspector is in [§18](docs/ARCHITECTURE.md#18-mcp-server-bonus).
+
+---
+
+## 9. Tests and CI
+
+```bash
+pnpm test                                # unit tests
+REQUIRE_INTEGRATION=1 pnpm test          # + integration tests (needs pnpm infra:up)
+pnpm lint && pnpm typecheck && pnpm format:check
+```
+
+There are **1,273 tests** in 115 files, all passing. They cover:
+
+- **Unit:** the circuit breaker, error classification, budgets under concurrency, PII detectors, the cache guards, and the SSE parser.
+- **Integration:** against real Postgres and Redis.
+- **Compatibility:** the official `openai` SDK and LangChain.
+- **Contract:** the evaluator hooks and the chaos header, for every provider, with and without streaming and tools.
+- **Agent:** the refund agent's scenarios, including 5 refunds of one order at the same time (exactly one goes through) and forged eligibility tokens.
+
+GitHub Actions runs format, lint, typecheck, migrations, every test and `pnpm audit` on each push, plus a **gitleaks** secret scan.
+
+---
+
+## 10. Known limitations and future scope
+
+The full, honest list is in [§22](docs/ARCHITECTURE.md#22-known-limitations-documented-honestly). The main points:
+
+- **One server.** The two gateway replicas survive a crashed process, not a lost machine, and there are no automated database backups.
+- **Embeddings are slow on the free tier** (about 0.5 s). The semantic cache and the meaning-based topic check are therefore opt-in, and are timed separately from the gateway overhead.
+- **The cache is deliberately conservative.** It would rather miss than serve a wrong answer, so its hit rate is lower than it could be.
+- **Only the refund agent has its own database role.** The other services share the owner role; the plan is one role per service.
+- **No Prometheus `/metrics` endpoint.** Live metrics come from the console's dashboard and the analytics API.
+
+**Future scope:** A/B routing with online metrics (bonus), PII detection for Hindi text (bonus), a `/metrics` endpoint, an LLM-judge scorer for evals, and one database role per service.
+
+---
+
+## 11. AI usage log
+
+**Tool:** Claude Code (Anthropic), used as a pair programmer for the design discussion, the code, the tests and these docs. Every decision in ARCHITECTURE.md was discussed and approved before it was built, and I reviewed every module.
+
+**How the output was checked:**
+
+- **Real providers, not memory.** The provider behaviour the code relies on (error formats, streaming, token counts) was probed against Gemini and Groq. The answers were saved as recorded fixtures, and the tests replay them.
+- **Tests with every change**, and the full suite at the end of each phase.
+- **A local production rehearsal:** the whole Docker stack, behind Caddy on HTTPS, before the real deploy.
+- **The live checks** in §1, run against the real server.
+
+**Cases where AI output was wrong and was caught:**
+
+- **TypeScript 7 and ESLint:** TypeScript 7 was first suggested, but it lacks the compiler API that `typescript-eslint` needs. The project uses TypeScript 6.
+- **Gemini's `[DONE]`:** Gemini looked as if it never sent the final `[DONE]` line until the raw bytes were checked. The parser was written from what the bytes actually showed.
+- **Caching PII answers:** an early claim said answers containing PII tokens could be cached. It was wrong and was corrected before it was built.
+- **The docs overstated the bonuses:** they described Hindi PII and A/B routing as built. They were corrected to "future scope".
+- **The production env template turned shadow traffic off.** That would have disabled G3 on the live server; it was fixed.
+- **Found on the live server:** the server's Gemini key had been pasted wrong. Gemini answers a bad key with HTTP **400** rather than 401, so the gateway treated it as the client's fault and didn't fail over. The fault was reproduced against the real API. The fix: a 400 that says the key is invalid now fails over to the other provider, with a test.
+- **Found by CI:** two budget tests used a fixed date, and Redis deleted their keys once that date's expiry passed. The tests now use 10:00 IST of the current day.
