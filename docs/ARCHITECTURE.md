@@ -1599,7 +1599,7 @@ The two write tools stay available locally (stdio), where the person running the
 | **No secrets** in the repo **or its history** | `.env` git-ignored (only `.env.example` tracked); CI gitleaks job scans each push's commits; a full-history gitleaks scan before submitting; manual scan of tracked files for the real key values before submitting; recorded fixtures contain no keys (checked). If a secret ever lands in a commit: **rotate the key first**, then rewrite history. Full-history scan (23 Dec): one finding, a made-up UUID in an early test file (`usage-events.test.ts`, commit `2ac6aaf`), not a secret; the current file no longer matches the pattern, so history was not rewritten | Every push (CI) + final check |
 | **Live link works in an incognito window** | Final run in a private window, logged out, no cache: admin UI login with each test login, refund chat end to end, the README's `curl` examples against the live URL, valid HTTPS certificate, the eval hooks reachable | Phase 5 (first deploy) and Phase 14 (final) |
 | **README.md**: setup, `.env.example`, test logins, feature status, AI usage log | Outline in §25; every command in it is run from a fresh clone before submitting | Phase 14 |
-| **ARCHITECTURE.md**: diagram, data model, trade-offs | §2.1 (diagram), §13 (data model), §24 (trade-offs) | Kept in sync with code each phase |
+| **ARCHITECTURE.md**: diagram, data model, trade-offs | §2 (diagram), §13 (data model), §24 (trade-offs) | Kept in sync with code each phase |
 | **Required endpoints and tool names kept exactly** | §16 pinned-strings table + contract test in CI | Phase 2 (hooks), Phase 3 (chaos), Phase 10 (agent tools) |
 
 ## 24. Trade-offs
