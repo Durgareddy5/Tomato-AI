@@ -4,6 +4,7 @@ import {
   type ChatCompletion,
   type ChatRequest,
   type ProviderRegistry,
+  UpstreamAbortedError,
 } from '@tomato/providers';
 import { describe, expect, it } from 'vitest';
 import type { RoutingPolicy } from '../routing/routing-policy.model';
@@ -89,7 +90,9 @@ const offer = (p: RoutingPolicy, i = 0): ShadowOffer => ({
   keepPreviews: false,
 });
 
-async function setup(opts: { fail?: boolean; hang?: boolean; random?: () => number } = {}) {
+async function setup(
+  opts: { fail?: boolean; hang?: boolean; aborted?: boolean; random?: () => number } = {},
+) {
   const queries: Array<{ sql: string; params: unknown[] }> = [];
   const sent: ChatRequest[] = [];
   const completion: ChatCompletion = {
@@ -113,6 +116,7 @@ async function setup(opts: { fail?: boolean; hang?: boolean; random?: () => numb
         sent.push(req);
         if (opts.hang) await new Promise(() => undefined);
         if (opts.fail) throw Object.assign(new Error('boom'), { kind: 'server_error' });
+        if (opts.aborted) throw new UpstreamAbortedError(); // what the adapter throws when the signal fires
         return { completion, droppedParams: [] };
       },
     }),
@@ -188,5 +192,14 @@ describe('ShadowDispatcher', () => {
     expect(result.params[10]).toBe('error');
     expect(result.params[11]).toBe('server_error');
     expect(result.params[16]).toBeNull();
+  });
+
+  it('records a candidate cut off by the shadow timeout as "timeout", not the error class name', async () => {
+    const { dispatcher, queries } = await setup({ aborted: true });
+    dispatcher.offer(offer(policy(100)));
+    await settle();
+    const result = queries.find((q) => q.sql.includes('shadow_results'))!;
+    expect(result.params[10]).toBe('error');
+    expect(result.params[11]).toBe('timeout');
   });
 });

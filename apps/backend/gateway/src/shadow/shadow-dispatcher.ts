@@ -1,7 +1,13 @@
 import { costOf, type UsageCharge } from '@tomato/core';
 import { writeShadowCharge, type Queryable } from '@tomato/db';
 import type { Logger } from '@tomato/observability';
-import type { ChatRequest, ModelSpec, ProviderRegistry, Usage } from '@tomato/providers';
+import {
+  UpstreamAbortedError,
+  type ChatRequest,
+  type ModelSpec,
+  type ProviderRegistry,
+  type Usage,
+} from '@tomato/providers';
 import { tokensFromUsage } from '../billing/billing-session';
 import { estimateTokens } from '../billing/estimate';
 import type { PricingStore } from '../billing/pricing-store';
@@ -184,7 +190,12 @@ export class ShadowDispatcher {
         created: Math.floor(this.now() / 1000),
       }));
     } catch (error) {
-      const kind = (error as { kind?: string }).kind ?? (error as Error).name ?? 'error';
+      // The only abort here is our own SHADOW_TIMEOUT_MS signal: report it as a
+      // timeout, the platform's word for it, not the adapter's error class name.
+      const kind =
+        error instanceof UpstreamAbortedError
+          ? 'timeout'
+          : ((error as { kind?: string }).kind ?? (error as Error).name ?? 'error');
       await this.save({
         ...base,
         status: 'error',
