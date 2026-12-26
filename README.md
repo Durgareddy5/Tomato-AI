@@ -266,15 +266,32 @@ done
 # 1 200 … 5 200, then 6 429
 ```
 
-**12. Try shadow traffic (G3).** It needs the admin console (§2):
+**12. Try shadow traffic and its comparison report (G3).** Shadow traffic answers the question _"would another model do as well, and what would it cost?"_ without risk to users. After a request is answered, a copy goes to a **candidate** model. The candidate's answer is compared with the served one, never shown to anyone, and its tool calls are never run. Its cost is charged to the platform, never to the team's budget. You need the admin console (§2):
 
-1. Sign in as the platform admin, open **Teams**, then the team whose key you are using. A trace in **Traces** shows which team a request belongs to.
-2. In the **Routing** tab, edit the default policy: pick a **shadow candidate**, a model the policy doesn't already serve with, set the sample to **100%**, and save.
-3. Send a few ordinary requests with that team's key. Each one is answered as usual; afterwards, a copy goes to the candidate.
-4. Open the **Shadow** tab:
-   - **Candidates** sums up the window: calls, errors, agreement, latency and cost of the served model next to the candidate.
-   - **Latest shadow calls** has one row per copy, with the candidate's result, agreement, latency and cost. The **Served request** link opens the trace of the request the user sent. The candidate's call has no trace of its own.
-5. When you're done, set the shadow model back to **None** in Routing: each shadow call uses free-tier quota.
+1. Sign in as the platform admin, open **Teams**, then your team: it's named `eval-…`, and its id is the `x-tomato-team-id` from step 1.
+2. In the **Routing** tab, click **Override for this team**. A new team uses the platform default; this makes a copy for your team only, so other teams are not affected. Pick a **shadow candidate** that the policy doesn't already use, for example `openai/gpt-oss-120b`. Set the sample to **100%**, and save.
+3. Send 5–10 requests with that team's key, **each with a different question and without the chaos header**. A cache hit never reaches a provider, so it sends no copy, and chaos requests are never shadowed. Each request is answered as usual, and the copy goes out afterwards.
+4. Open the **Shadow** tab. Pick a time window at the top (15 min, 1 h, 24 h or 7 days; 24 h by default).
+
+**The comparison report** is the Shadow tab's **Candidates** table, one row per route and candidate:
+
+| Column                     | What it tells you                                                                                                                                                                                                                                   |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Calls, Errors              | How many copies were sent, and how many the candidate failed                                                                                                                                                                                        |
+| Agreement avg, p50         | How close the candidate's answers were to the served ones (100% = the same). JSON is compared field by field, tool calls by name and arguments, text by word overlap, so a good paraphrase scores lower than it deserves. Failed calls are left out |
+| Latency served → candidate | Average time of the served model next to the candidate's, over successful calls                                                                                                                                                                     |
+| Candidate p95              | The candidate's slow end                                                                                                                                                                                                                            |
+| Cost served → candidate    | Total ₹ of the served answers next to what the candidate would have cost                                                                                                                                                                            |
+
+Below it, **Latest shadow calls** lists the 50 most recent copies, each with its result, agreement, latency and cost. The **Served request** link opens the trace of the request the user sent. The candidate's call has no trace of its own.
+
+**How to read it: an example from the live server.** 10 calls and 3 errors (2 `rate_limit`, 1 `timeout`). Agreement 100%. Latency 1.29 s → 8.97 s. Cost ₹0.0091 → ₹0.44.
+
+The candidate gave the same answers, but it was about 7× slower, about 48× more expensive, and failed 3 times in 10. **Verdict: don't switch.** A candidate worth switching to has high agreement, few errors, and acceptable latency and cost.
+
+The same report is available as JSON at `GET /api/teams/<team id>/shadow?window=24h`, for a signed-in console user.
+
+5. When you're done, set the shadow model back to **None** in Routing, or remove your team's override with the bin icon: each shadow call uses free-tier quota.
 
 Every call above appears in the admin console under **Traces**, including the failed ones.
 
