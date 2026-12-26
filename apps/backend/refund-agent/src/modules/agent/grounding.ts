@@ -143,10 +143,34 @@ export function systemMessage(
       if (options.modelFailed) {
         return "Sorry, I couldn't finish that just now. Please try again in a moment.";
       }
-      const missing = last('order_not_found');
-      return missing
-        ? `I couldn't find order ${missing.orderId} on your account. Could you check the order number? Order numbers start with TMT-.`
-        : 'Could you tell me the order number (it starts with TMT-) and what you would like to do?';
+      // The latest lookup decides: an order just found is described, not asked for again.
+      const looked = effects.findLast(
+        (e): e is Extract<ToolEffect, { kind: 'order' | 'order_not_found' }> =>
+          e.kind === 'order' || e.kind === 'order_not_found',
+      );
+      if (looked?.kind === 'order_not_found') {
+        return `I couldn't find order ${looked.orderId} on your account. Could you check the order number? Order numbers start with TMT-.`;
+      }
+      if (looked?.kind === 'order') {
+        return `${orderLine(looked)} What would you like to do with it?`;
+      }
+      return 'Could you tell me the order number (it starts with TMT-) and what you would like to do?';
     }
+  }
+}
+
+/** One sentence about a looked-up order, from the tool's facts only. */
+function orderLine(o: Extract<ToolEffect, { kind: 'order' }>): string {
+  switch (o.status) {
+    case 'delivered':
+      return o.deliveredOn
+        ? `Order ${o.orderId} was delivered on ${o.deliveredOn}.`
+        : `Order ${o.orderId} has been delivered.`;
+    case 'shipped':
+      return `Order ${o.orderId} has shipped and is on its way.`;
+    case 'placed':
+      return `Order ${o.orderId} has been placed and hasn't shipped yet.`;
+    case 'cancelled':
+      return `Order ${o.orderId} has been cancelled.`;
   }
 }

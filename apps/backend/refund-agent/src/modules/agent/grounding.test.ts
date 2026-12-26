@@ -123,6 +123,59 @@ describe('grounded final answer', () => {
     });
   });
 
+  describe('the system\'s own "needs_info" reply uses the order it looked up', () => {
+    const looked = (o: Partial<Extract<ToolEffect, { kind: 'order' }>> = {}): ToolEffect => ({
+      kind: 'order',
+      orderId: 'TMT-20002',
+      status: 'delivered',
+      deliveredOn: '2026-11-16',
+      ...o,
+    });
+
+    it('an unsupported "not_eligible" after a lookup describes that order, not "which order?"', () => {
+      // Live, 26 Dec: "What is the status of order TMT-20002?" (delivered 40 days
+      // ago). The model claimed not_eligible without the check; the override
+      // then asked for the order number the customer had just given.
+      const answer = groundAnswer({ status: 'not_eligible', message: 'Not eligible.' }, [looked()]);
+      expect(answer).toMatchObject({ status: 'needs_info', overridden: true });
+      expect(answer.message).toBe(
+        'Order TMT-20002 was delivered on 2026-11-16. What would you like to do with it?',
+      );
+      expect(answer.message).not.toContain('order number');
+    });
+
+    it('each order status in plain words', () => {
+      const reply = (o: Partial<Extract<ToolEffect, { kind: 'order' }>>) =>
+        groundAnswer(undefined, [looked(o)]).message;
+      expect(reply({ status: 'shipped', orderId: 'TMT-20005', deliveredOn: null })).toBe(
+        'Order TMT-20005 has shipped and is on its way. What would you like to do with it?',
+      );
+      expect(reply({ status: 'placed', deliveredOn: null })).toContain("hasn't shipped yet");
+      expect(reply({ status: 'cancelled', deliveredOn: null })).toContain('has been cancelled');
+      expect(reply({ status: 'delivered', deliveredOn: null })).toContain('has been delivered');
+    });
+
+    it('the latest lookup decides', () => {
+      expect(groundAnswer(undefined, [looked(), notFound]).message).toContain("couldn't find");
+      expect(groundAnswer(undefined, [notFound, looked()]).message).toContain(
+        'was delivered on 2026-11-16',
+      );
+    });
+
+    it('with no lookup at all, it still asks for the order number', () => {
+      expect(groundAnswer({ status: 'refunded', message: 'Done!' }, []).message).toContain(
+        'order number',
+      );
+    });
+
+    it('a model answer that is supported keeps its own message', () => {
+      const ok = groundAnswer({ status: 'needs_info', message: 'It was delivered on 16 Nov.' }, [
+        looked(),
+      ]);
+      expect(ok).toMatchObject({ overridden: false, message: 'It was delivered on 16 Nov.' });
+    });
+  });
+
   it('no usable final answer: the system answers from the facts', () => {
     expect(groundAnswer(undefined, [refunded])).toMatchObject({
       status: 'refunded',

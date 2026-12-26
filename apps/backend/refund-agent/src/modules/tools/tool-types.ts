@@ -1,7 +1,7 @@
 import type { PgPool } from '@tomato/db';
 import { z } from 'zod';
 import type { EligibilityTokens } from '../policy/eligibility-token';
-import type { RefundAction, RefundRule } from '../policy/refund-policy';
+import type { OrderStatus, RefundAction, RefundRule } from '../policy/refund-policy';
 import type { NotificationTemplate, RefundStatus } from '../store/refund.repository';
 
 /**
@@ -23,6 +23,8 @@ export interface ToolContext {
  * model's words never do.
  */
 export type ToolEffect =
+  /** get_order_details found the order: what the system's own reply may say about it. */
+  | { kind: 'order'; orderId: string; status: OrderStatus; deliveredOn: string | null }
   | { kind: 'order_not_found'; orderId: string }
   | {
       kind: 'eligibility';

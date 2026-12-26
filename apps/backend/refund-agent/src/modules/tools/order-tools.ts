@@ -65,7 +65,14 @@ export const getOrderDetails: Tool<{ order_id: string }> = {
           : null,
         refund: refund ? { status: refund.status, amount_inr: refund.amount_inr } : null,
       },
-      effects: [],
+      effects: [
+        {
+          kind: 'order',
+          orderId: order.id,
+          status: order.status,
+          deliveredOn: day(order.delivered_at),
+        },
+      ],
     };
   },
 };
