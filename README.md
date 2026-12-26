@@ -22,7 +22,7 @@ The full design, with the reasons behind every decision, is in **[docs/ARCHITECT
 
 **Evaluating this project? Start here:**
 
-1. **[§1 Try it](#1-try-it-about-10-minutes):** copy-paste commands against the live server for every feature: failover, streaming, tools, limits, PII, cache, schemas and shadow traffic. The commands need only `curl` and `python3`.
+1. **[§1 Try it](#1-try-it-about-15-minutes):** copy-paste commands against the live server for every feature: failover, streaming, tools, limits and budgets, PII, cache, schemas, shadow traffic, route policies, evals and promotion, and the trace pipeline. The commands need only `curl` and `python3`.
 2. **[§2 Test logins](#2-test-logins):** sign in to the admin console and the refund chat. All passwords are there.
 3. **[§3 Feature status](#3-feature-status):** each requirement (M1–M8, G1–G3, bonuses) and where to see it.
 4. **[Behaviour that is intended](#behaviour-that-is-intended):** read it if something looks wrong. For example, a `429 providers_rate_limited` means the free-tier quota is used up for a minute.
@@ -32,7 +32,7 @@ The full design, with the reasons behind every decision, is in **[docs/ARCHITECT
 
 ## Contents
 
-1. [Try it (about 10 minutes)](#1-try-it-about-10-minutes)
+1. [Try it (about 15 minutes)](#1-try-it-about-15-minutes)
 2. [Test logins](#2-test-logins)
 3. [Feature status](#3-feature-status)
 4. [Load test results (G2)](#4-load-test-results-g2)
@@ -46,7 +46,7 @@ The full design, with the reasons behind every decision, is in **[docs/ARCHITECT
 
 ---
 
-## 1. Try it (about 10 minutes)
+## 1. Try it (about 15 minutes)
 
 Every command runs against the live server, so you can paste them as they are, in one terminal and in order (later steps use `$BASE` and `$KEY` from step 1). You need only `curl` and `python3`. Nothing needs installing, and there is no sign-up.
 
@@ -239,6 +239,18 @@ curl -si $BASE/v1/chat/completions -H "Authorization: Bearer $KEY" -H 'Content-T
 # x-tomato-schema: valid
 ```
 
+`X-Tomato-Schema` takes one of five values. The trace records the same value, plus the outcome of the repair:
+
+| Value       | Meaning                                                                                                                 |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `valid`     | The first answer matched the schema                                                                                     |
+| `repaired`  | The first answer didn't match. The one automatic repair retry (same model, told what was wrong) produced a matching one |
+| `invalid`   | It still doesn't match after the repair, or no repair was possible (for example, the team's budget couldn't cover it)   |
+| `truncated` | The answer was cut off by `max_tokens`, so it wasn't checked                                                            |
+| `unchecked` | The schema itself can't be used (for example, it doesn't compile)                                                       |
+
+A streamed answer is checked only once it has finished, and isn't repaired: its first chunks have already been sent.
+
 **10. Hit the semantic cache.** Send the same question twice, then reworded:
 
 ```bash
@@ -265,6 +277,26 @@ for i in 1 2 3 4 5 6; do
 done
 # 1 200 … 5 200, then 6 429
 ```
+
+**And the budget.** A team with a tiny ₹ budget is refused before any provider is called, because the request's estimated cost doesn't fit:
+
+```bash
+KB=$(curl -s $BASE/api/eval/team -H 'Content-Type: application/json' -d '{"budget_inr":0.0001}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["api_key"])')
+curl -s $BASE/v1/chat/completions -H "Authorization: Bearer $KB" -H 'Content-Type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"Write two sentences about rivers."}]}'
+# 429 {"error":{"message":"This team's budget does not cover this request for the current period (IST).", ... "code":"budget_exceeded"}}
+```
+
+The three 429s are told apart by `code`:
+
+- `rate_limit_exceeded`: the key's requests per minute;
+- `budget_exceeded`: the team's ₹ or token budget;
+- `providers_rate_limited`: the providers' free-tier quota (see _Behaviour that is intended_).
+
+Budgets can be **daily or monthly** (IST), in **₹ and/or tokens**. `budget_inr` sets a monthly ₹ budget. Set the others in the console: **Teams → team → Budgets**.
+
+**Usage accounting.** The `usage` in each response is the provider's own token count. The trace records the same numbers, with the ₹ cost worked out from them. You can check this on the live server: send a request, then open its trace and compare `prompt_tokens` and `completion_tokens`. Each request's cost is also charged to the team's budget (**Budgets** tab) and written to the usage ledger, which the dashboard's spend by team is built from.
 
 **12. Try shadow traffic and its comparison report (G3).** Shadow traffic answers the question _"would another model do as well, and what would it cost?"_ without risk to users. After a request is answered, a copy goes to a **candidate** model. The candidate's answer is compared with the served one, never shown to anyone, and its tool calls are never run. Its cost is charged to the platform, never to the team's budget. You need the admin console (§2):
 
@@ -293,31 +325,77 @@ The same report is available as JSON at `GET /api/teams/<team id>/shadow?window=
 
 5. When you're done, set the shadow model back to **None** in Routing, or remove your team's override with the bin icon: each shadow call uses free-tier quota.
 
+**13. Set a policy for one route (M2).** A team can route each feature differently. The client names the feature with the `X-Tomato-Route` header:
+
+1. In the console, open your team, then go to **Routing → Add route**. Name the route (for example `summaries`), pick a strategy (**cheapest**, **fastest** or **quality**) and its models, and save.
+2. Send the same request with and without the header:
+
+```bash
+curl -si $BASE/v1/chat/completions -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -H 'X-Tomato-Route: summaries' -H 'Cache-Control: no-cache' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"Summarise in one line: the moon orbits the earth."}]}' \
+  | grep -i '^x-tomato-\(model\|request-id\)'
+```
+
+Tested on the live server, with a `quality` policy on `summaries`:
+
+- **without the header:** the team default (`cheapest`) answered with `openai/gpt-oss-20b`;
+- **with the header:** the route's policy answered with `openai/gpt-oss-120b`.
+
+Each trace shows the route and why that model was picked, for example `strategy=quality; requested=auto; order=openai/gpt-oss-120b,gemini-3.1-flash-lite`. A route with no policy of its own uses the team default, then the platform default.
+
+**14. Compare prompt versions, then promote one (M6).** The eval prompt `refund-assistant` and its dataset `refund-decisions` (20 cases with known answers) belong to the **refund-agent** team:
+
+1. Go to **Evaluations**, pick the **refund-agent** team, then **New run**.
+2. Pick the prompt `refund-assistant`, the dataset, **versions 1 and 2**, and **2 models**, then **Start run**. The eval runner works in the background and the page fills in as it goes.
+3. The run's **Comparison** table has one row per version and model, with:
+   - accuracy, with its 95% interval;
+   - errors and the valid-JSON rate;
+   - latency;
+   - cost per case.
+
+   It marks the best combination, and any others within the noise. A failed case counts as wrong.
+
+4. To promote: go to **Prompts → the prompt → Promote**, and point `production` at a version. Every gateway serves it on the next request, with no deploy. The label history and the **Audit** page record who promoted what and why.
+
+A real example: the refund agent's own prompt (`refund-agent`) went from version 3 to 4, then 5, on the live server, to fix two behaviours found in testing. Each promotion changed the agent within seconds.
+
+**15. Watch the trace pipeline (M7).** Traces never slow a request down: the gateway adds each one to a Redis stream after the response, and the trace worker writes it to Postgres. Sign in as the admin and open **Pipeline** to see:
+
+- whether the dashboards are up to date;
+- each stream's backlog and lag;
+- dead letters;
+- traces lost on the way (zero on the live server).
+
 Every call above appears in the admin console under **Traces**, including the failed ones.
 
 ### Behaviour that is intended
 
 These can look like bugs while testing. Each one is deliberate:
 
-| What you see                                                                                                   | Why                                                                                                                                                                                                                |
-| -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| The **same question sent twice** comes back the second time with `x-tomato-cache: hit` and `usage` of 0 tokens | Teams made by `/api/eval/team` start with the semantic cache on for every route, and a cached answer costs no model tokens. To test token accounting, vary the question or send `Cache-Control: no-cache`          |
-| A cached answer still uses up the key's requests per minute                                                    | The rate limit is checked before the cache lookup                                                                                                                                                                  |
-| "What is my order status?" is never cached                                                                     | Personal questions, and any with order ids, amounts, dates or PII, always bypass the cache, so one customer's answer can't reach another                                                                           |
-| Some traces show the prompt and answer text, others don't                                                      | Text previews are **sampled**: always kept for errors, fallbacks and slow requests, and for 10% of normal ones (`TRACE_PREVIEW_SAMPLE_RATE`). Every request still gets a full trace with its numbers               |
-| A trace preview shows `[PHONE_…]` instead of the number                                                        | Previews show what the provider saw: PII as tokens, never the real value                                                                                                                                           |
-| Requests rejected for a bad key, an invalid body or the rate limit have no preview at all                      | They stop before the stage that records the text                                                                                                                                                                   |
-| Refunding the same order a second time answers "already refunded"                                              | Refunds are idempotent per order. Refunded demo orders stay refunded until the demo data is seeded again                                                                                                           |
-| A refund-chat answer is marked "Corrected from the records"                                                    | The model's final answer contradicted what the tools actually did, so the system rewrote it from the facts                                                                                                         |
-| A small `max_tokens` (say 10) returns `"content": null` with `finish_reason: "length"`                         | `auto` can pick `openai/gpt-oss-20b`, a reasoning model whose hidden thinking counts toward the cap (`usage.completion_tokens_details.reasoning_tokens`). Use a larger `max_tokens`, or name a non-reasoning model |
-| A request for one model is answered by another, and `model` in the response names the other one                | That model's provider failed, or was failed by the chaos header, so the request fell back. `model` and `X-Tomato-Model` always name the model that actually answered                                               |
-| `X-Tomato-Dropped-Params: seed`                                                                                | Gemini rejects `seed`, `presence_penalty` and `frequency_penalty`. They are dropped and reported instead of failing the request                                                                                    |
-| `429` with `code: providers_rate_limited` after many quick requests                                            | Every provider's **free-tier** quota is used up for now (Groq allows about 10 requests a minute per model). It isn't your team's limit, which says `rate_limit_exceeded`. Wait for `Retry-After`                   |
-| A blocked topic, asked in other words, sometimes gets through under heavy load                                 | Matching by meaning needs an embedding call, and Gemini's free tier allows 100 a minute. Past that, only the phrase check runs, and the trace shows `topic_check: phrase_only`. The exact phrase is always blocked |
-| The first Gemini call right after a deploy can fail with `deadline`, then works                                | The connection to the provider is cold after a restart. The calls after it are fast                                                                                                                                |
-| A team created in the console never hits the cache (`x-tomato-cache: bypass`, reason `not_enabled`)            | Caching is opt-in per route. Only teams made by `/api/eval/team` start with it on. Add a rule in the team's **Cache** tab                                                                                          |
-| In the **Shadow** tab, candidate errors such as `rate_limit` or `timeout`                                      | The candidate hit its free-tier limit or the 30 s shadow time limit. Users never see these: they were already answered by the served model                                                                         |
-| A `curl` whose text contains an apostrophe (`What's`) returns `400 invalid_json`                               | The shell's single quotes end at the apostrophe, so the JSON is cut short before it is sent. Write `'\''` for each apostrophe, or leave it out                                                                     |
+| What you see                                                                                                   | Why                                                                                                                                                                                                                                                                                                                                                                                                     |
+| -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The **same question sent twice** comes back the second time with `x-tomato-cache: hit` and `usage` of 0 tokens | Teams made by `/api/eval/team` start with the semantic cache on for every route, and a cached answer costs no model tokens. To test token accounting, vary the question or send `Cache-Control: no-cache`                                                                                                                                                                                               |
+| A cached answer still uses up the key's requests per minute                                                    | The rate limit is checked before the cache lookup                                                                                                                                                                                                                                                                                                                                                       |
+| "What is my order status?" is never cached                                                                     | Personal questions, and any with order ids, amounts, dates or PII, always bypass the cache, so one customer's answer can't reach another                                                                                                                                                                                                                                                                |
+| Some traces show the prompt and answer text, others don't                                                      | Text previews are **sampled**: always kept for errors, fallbacks and slow requests, and for 10% of normal ones (`TRACE_PREVIEW_SAMPLE_RATE`). Every request still gets a full trace with its numbers                                                                                                                                                                                                    |
+| A trace preview shows `[PHONE_…]` instead of the number                                                        | Previews show what the provider saw: PII as tokens, never the real value                                                                                                                                                                                                                                                                                                                                |
+| Requests rejected for a bad key, an invalid body or the rate limit have no preview at all                      | They stop before the stage that records the text                                                                                                                                                                                                                                                                                                                                                        |
+| Refunding the same order a second time answers "already refunded"                                              | Refunds are idempotent per order. Refunded demo orders stay refunded until the demo data is seeded again                                                                                                                                                                                                                                                                                                |
+| A refund-chat answer is marked "Corrected from the records"                                                    | The model's final answer contradicted what the tools actually did, so the system rewrote it from the facts                                                                                                                                                                                                                                                                                              |
+| A small `max_tokens` (say 10) returns `"content": null` with `finish_reason: "length"`                         | `auto` can pick `openai/gpt-oss-20b`, a reasoning model whose hidden thinking counts toward the cap (`usage.completion_tokens_details.reasoning_tokens`). Use a larger `max_tokens`, or name a non-reasoning model                                                                                                                                                                                      |
+| A request for one model is answered by another, and `model` in the response names the other one                | That model's provider failed, or was failed by the chaos header, so the request fell back. `model` and `X-Tomato-Model` always name the model that actually answered                                                                                                                                                                                                                                    |
+| `X-Tomato-Dropped-Params: seed`                                                                                | Gemini rejects `seed`, `presence_penalty` and `frequency_penalty`. They are dropped and reported instead of failing the request                                                                                                                                                                                                                                                                         |
+| `429` with `code: providers_rate_limited` after many quick requests                                            | Every provider's **free-tier** quota is used up for now (Groq allows about 10 requests a minute per model). It isn't your team's limit, which says `rate_limit_exceeded`. Wait for `Retry-After`                                                                                                                                                                                                        |
+| A blocked topic, asked in other words, sometimes gets through under heavy load                                 | Matching by meaning needs an embedding call, and Gemini's free tier allows 100 a minute. Past that, only the phrase check runs, and the trace shows `topic_check: phrase_only`. The exact phrase is always blocked                                                                                                                                                                                      |
+| The first Gemini call right after a deploy can fail with `deadline`, then works                                | The connection to the provider is cold after a restart. The calls after it are fast                                                                                                                                                                                                                                                                                                                     |
+| A team created in the console never hits the cache (`x-tomato-cache: bypass`, reason `not_enabled`)            | Caching is opt-in per route. Only teams made by `/api/eval/team` start with it on. Add a rule in the team's **Cache** tab                                                                                                                                                                                                                                                                               |
+| In the **Shadow** tab, candidate errors such as `rate_limit` or `timeout`                                      | The candidate hit its free-tier limit or the 30 s shadow time limit. Users never see these: they were already answered by the served model                                                                                                                                                                                                                                                              |
+| A `curl` whose text contains an apostrophe (`What's`) returns `400 invalid_json`                               | The shell's single quotes end at the apostrophe, so the JSON is cut short before it is sent. Write `'\''` for each apostrophe, or leave it out                                                                                                                                                                                                                                                          |
+| After many chaos requests, every circuit breaker in **Providers** is still **closed**                          | Chaos failures are left out of the breaker on purpose, so a test can't change routing for other teams. Real failures do count: 5 in a row, or at least 50% of 10 or more requests in 30 s, opens a model's breaker for 30 s. A bad provider key opens all of that provider's breakers at once, which happened on the live server when a key was pasted wrong (§11)                                      |
+| The Overview's **error rate** is high, for example 45%                                                         | It counts every non-2xx response, including the 429s that rate limits and budgets return when they work as intended. Testing them makes the number jump. The line under the number splits it, for example `3 5xx · 157 429`: only the 5xx are failures, and the tile turns red only when they pass 5%                                                                                                   |
+| Some traces from before 26 Dec show a gateway overhead of about 500 ms                                         | Until then, the Gemini embedding call (semantic cache, topic check) was counted as gateway time. It's a provider call, and is now left out. See §4                                                                                                                                                                                                                                                      |
+| An older eval run shows low accuracy, with many errors for `gemini-3.6-flash`                                  | That model's free-tier quota ran out during the run (`rate limited: still 429 after 4 retries`), and a failed case counts as wrong. On the cases it did answer, it was right every time. `qwen/qwen3.8-27b` sometimes calls the `get_order` tool even though the facts are already in the prompt, and the eval rightly scores that as wrong. Models with more free-tier quota give a cleaner comparison |
 
 ---
 
@@ -372,7 +450,7 @@ Things to notice:
 | **M7** | A trace per request (route, provider, tokens, ₹, latency, cache hit, fallback); dashboard with p50 and p95 latency, error rate and spend by team   | ✅                 | Console → Overview and Traces. Traces are written off the hot path: gateway → Redis Streams → trace worker → Postgres. [§10](docs/ARCHITECTURE.md#10-observability-traces-pipeline-dashboard) |
 | **M8** | Refund agent with tools on a mock orders database, running through the gateway, with its traces visible                                            | ✅                 | The refund chat link; console → Conversations. 5 tools; the business rules are in code, not in the prompt. [§12](docs/ARCHITECTURE.md#12-reference-agent)                                     |
 | **G1** | Admin UI for teams, keys, budgets and policies                                                                                                     | ✅                 | The console link. Roles: admin, owner, viewer                                                                                                                                                 |
-| **G2** | Load test: 50 concurrent streams, gateway overhead p95 under 50 ms                                                                                 | ✅                 | p95 **13.6 ms**, see §4 below                                                                                                                                                                 |
+| **G2** | Load test: 50 concurrent streams, gateway overhead p95 under 50 ms                                                                                 | ✅                 | p95 **13.6 ms** in the load test, **15.6 ms** live; see §4 below                                                                                                                              |
 | **G3** | Shadow traffic to a candidate model, with a comparison report                                                                                      | ✅                 | Console → team → Routing (pick a candidate and a sample %), then the Shadow tab. [§11.3](docs/ARCHITECTURE.md#11-prompt-registry-evals-shadow-traffic)                                        |
 | Bonus  | MCP server over the platform ("which team spent the most yesterday?")                                                                              | ✅ live, read-only | §8 below. [§18](docs/ARCHITECTURE.md#18-mcp-server-bonus)                                                                                                                                     |
 | Bonus  | A/B routing with online metrics                                                                                                                    | Future scope       | The design is in [§19](docs/ARCHITECTURE.md#19-ab-routing-with-online-metrics-bonus-future-scope)                                                                                             |
@@ -385,6 +463,8 @@ Things to notice:
 The goal: **50 concurrent streams with gateway overhead p95 under 50 ms**, not counting the time the provider takes.
 
 The test uses a mock provider with a fixed speed (200 ms to the first token, then 20 ms per token). Free-tier providers can't take 50 parallel streams, and a known provider speed means what's left is the gateway's own time. The gateway measures its own overhead (auth, limits, budget, guardrails, routing) and records it on every trace. The script reads it from there after the run.
+
+**How overhead is calculated:** total time − provider time. Provider time is the chat call **and** any embedding call, which the semantic cache and the meaning-based topic check make to Gemini. For a stream, it's the time to the first byte, minus the same. Each trace's `timings` list every stage, so you can check the sum yourself.
 
 Measured on 2026-12-23 on one laptop (Apple M3, 8 GB), with the gateway, Postgres, Redis, mock and trace worker all on it. 50 streams for 20 s, after a 5 s warm-up:
 
@@ -402,6 +482,10 @@ pnpm loadtest:team && pnpm loadtest --vus 50 --duration 180
 ```
 
 The script exits with code 1 unless p95 is under 50 ms and no request failed. Details are in [§17](docs/ARCHITECTURE.md#17-load-test-g2).
+
+**On the live server**, real traffic gives the same picture: 129 requests on 26 Dec, real Gemini and Groq, gateway overhead **p50 4.2 ms, p95 15.6 ms, p99 40 ms**. To see it live, open the console's **Overview**, then switch the **Latency** chart to **Overhead**.
+
+The embedding call itself takes about 0.5 s on Gemini's free tier. It is still part of the client's total latency, but it's the provider's time, not the gateway's. Until 26 Dec it was counted as overhead, so traces from before then show p95 ≈ 485 ms for teams with the cache or the topic check on. The 7-day window still includes those traces until 2 Jan; the shorter windows (15 min, 1 h, 24 h) show only new ones.
 
 ---
 
@@ -617,7 +701,7 @@ GitHub Actions runs format, lint, typecheck, migrations, every test and `pnpm au
 The full, honest list is in [§22](docs/ARCHITECTURE.md#22-known-limitations-documented-honestly). The main points:
 
 - **One server.** The two gateway replicas survive a crashed process, not a lost machine, and there are no automated database backups.
-- **Embeddings are slow on the free tier** (about 0.5 s). The semantic cache and the meaning-based topic check are therefore opt-in, and are timed separately from the gateway overhead.
+- **Embeddings are slow on the free tier** (about 0.5 s). The semantic cache and the meaning-based topic check are therefore opt-in. Their embedding time is recorded on its own (`embed` in a trace's timings) and, like the chat call, left out of the gateway overhead (§4), but it does add to the total latency.
 - **The cache is deliberately conservative.** It would rather miss than serve a wrong answer, so its hit rate is lower than it could be.
 - **Only the refund agent has its own database role.** The other services share the owner role; the plan is one role per service.
 - **No Prometheus `/metrics` endpoint.** Live metrics come from the console's dashboard and the analytics API.

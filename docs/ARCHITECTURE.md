@@ -187,7 +187,7 @@ A module gets a `dto` file only when it returns API output (e.g. gateway `auth` 
 | — | **The hot path ends here** | | |
 | 12 | **request finalizer** (runs once on `finish`, `close` or error; §10.3) | **Settle** (§7.2) once both the response has ended and the handler has finished: one Lua call charges the actual cost and appends the event to the `usage` stream. Then the cache entry, the trace `XADD`, shadow traffic | Never blocks the client, and never depends on delivery |
 
-**Gateway overhead** = total time − provider time. It's recorded on every trace; the target is p95 < 50 ms.
+**Gateway overhead** = total time − provider time, where provider time is the chat call **and** any embedding call (semantic cache, meaning-based topic check: both are calls to Gemini). It's recorded on every trace; the target is p95 < 50 ms.
 
 ### 5.1 Streaming (SSE): the gateway must not break it
 
@@ -214,7 +214,7 @@ The gateway sits between the application and the provider, so it must pass token
 
 **Metrics:**
 - **TTFT** (time to first token) is recorded on every trace and shown on the dashboard.
-- Streaming overhead = gateway TTFT − provider TTFT, plus the delay the gateway adds per chunk.
+- Streaming overhead = gateway TTFT − provider TTFT − embedding time, plus the delay the gateway adds per chunk.
 
 **Tests:**
 - Official `openai` SDK and LangChain streaming tests (text and tool calls).
@@ -249,7 +249,7 @@ The gateway sits between the application and the provider, so it must pass token
 
 **Estimated cost per stage (no cache):** parsing and validation 0.5–2 ms · auth < 0.1 ms · Lua admission + reservation 0.5–1 ms · render < 0.1 ms · PII detection 0.2–1 ms · vault write ~0.5 ms (only when PII is found) · routing < 0.1 ms · building the provider request 0.5–1 ms → **about 3–6 ms at p50, 10–15 ms at p95** under 50 concurrent streams. These are estimates. Real p95 depends on network conditions, Redis operations, serialization and the deployment environment, so **the 50 ms target is something we benchmark (§17), not something we assume.**
 
-**How overhead is measured:** total − provider time; for streams, gateway TTFT − provider TTFT. Measured inside the gateway and recorded on every trace.
+**How overhead is measured:** total − provider time − embedding time; for streams, gateway TTFT − provider TTFT − embedding time. Measured inside the gateway (`gatewayOwnMs`) and recorded on every trace. Embedding calls are left out for the same reason as the chat call: they are time spent waiting on a provider (about 0.5 s each on Gemini's free tier), not the gateway's own work. Until 26 Dec they were counted as overhead, and the live dashboard showed p95 ≈ 485 ms for teams with the cache or the topic check on; the same traces without them gave p95 15.6 ms.
 | Everything else off the hot path | Settle, cache write, traces, shadow, latency statistics: all in the request finalizer (§10.3), never awaited by the client |
 
 Per-stage `timings` on every trace (§10.1) show where any overhead comes from.
@@ -701,9 +701,9 @@ A `POST /v1/pii/restore` call sends an event of kind `pii_restore`: it carries o
 { "validate": 0.4, "auth": 0.1, "admit": 0.9, "embed": 512.3, "guardrails_in": 514.0,
   "cache": 3.1, "cache_exact": 0.6, "cache_search": 2.2, "routing": 0.2,
   "provider": 1240.5, "provider_ttft": 410.2, "failover": 1241.0,
-  "guardrails_out": 0.8, "overhead": 516.9 }
+  "guardrails_out": 0.8, "overhead": 4.6 }
 ```
-`embed` is the embedding call (inside `guardrails_in` when the topic check made it, inside `cache` otherwise); overhead without it is `overhead − embed` (§5.2). A request that renders a registry prompt also has `prompt` (stage 5b, in memory: well under a millisecond).
+`embed` is the embedding call (inside `guardrails_in` when the topic check made it, inside `cache` otherwise). Like `provider`, it is left out of `overhead` (§5.2). A request that renders a registry prompt also has `prompt` (stage 5b, in memory: well under a millisecond).
 
 ### 10.2 Tracing across the whole flow (agent sessions)
 - The gateway accepts and returns the W3C **`traceparent`** header: it continues the caller's trace (same `trace_id`, the caller's span as `parent_span_id`, a new span for the request) or starts one, and returns `traceparent` naming its own span, so the caller can link to it. An invalid header starts a new trace. **`X-Tomato-Session-Id`** (optional) groups the calls of one agent conversation. The refund agent opens one trace per customer message; each gateway call and each **tool call** is a child span (tool spans are written by the agent to the same pipeline).
@@ -1518,7 +1518,7 @@ The two write tools stay available locally (stdio), where the person running the
   - The semantic layer is an exact search per fingerprint; it is fast while a fingerprint holds up to a few thousand entries (§13.3).
   - A hit does not count toward the budget's reservation: it makes none, and its only charge (an embedding, if made) is settled after.
 - **Embeddings (cache and topic check):**
-  - Measured at ~0.5 s per call on Gemini's free tier, which is far above the 50 ms overhead target: the stage is opt-in, bounded (`EMBEDDING_TIMEOUT_MS`) and reported separately (§5.2). A regional or self-hosted embedding model is the production fix.
+  - Measured at ~0.5 s per call on Gemini's free tier, which is far above the 50 ms overhead target: the stage is opt-in, bounded (`EMBEDDING_TIMEOUT_MS`), and its time is recorded as `embed` and left out of the gateway overhead, like any provider call (§5.2). It still adds to the client's total latency. A regional or self-hosted embedding model is the production fix.
   - Gemini's free tier allows **100 embedded texts per minute per project** (measured): under load, the 429 backoff turns the topic check into phrases only and the cache into exact only until the quota returns, with every such request recorded (`phrase_only`, `embed_unavailable`). The backoff is per gateway process.
   - Embeddings are charged at the paid list price (free on the free tier, §7.3) and checked against the team's headroom before the call, but not reserved: two concurrent calls can overshoot a nearly-exhausted budget by one embedding each (fractions of a paisa).
   - Topic similarity is calibrated on one small set (§8.3); a threshold per team is not exposed yet.
@@ -1634,7 +1634,7 @@ Each row is a decision explained in more detail elsewhere; this table collects t
 
 The README is written for someone seeing the project for the first time. It opens with the live links and a "start here" list for evaluators, then:
 
-1. **Try it**: copy-paste `curl` commands against the live server, each with its expected output: a health check, `POST /api/eval/team`, a plain call, streaming, a tool call, the official OpenAI SDK (Python and Node), `X-Tomato-Chaos`, a blocked topic, PII redaction, a JSON schema, the semantic cache, the rate limit and shadow traffic. It ends with **Behaviour that is intended**: what can look like a bug while testing, and why it isn't.
+1. **Try it**: copy-paste `curl` commands against the live server, each with its expected output: a health check, `POST /api/eval/team`, a plain call, streaming, a tool call, the official OpenAI SDK (Python and Node), `X-Tomato-Chaos`, a blocked topic, PII redaction, a JSON schema (and every `X-Tomato-Schema` value), the semantic cache, the rate limit and the budget (with how to check usage accounting), shadow traffic and its comparison report, a policy per route (`X-Tomato-Route`), an eval run comparing prompt versions and models then a promotion, and the trace pipeline. It ends with **Behaviour that is intended**: what can look like a bug while testing, and why it isn't.
 2. **Test logins**: the console logins (admin, owner, viewer) and the refund-chat customers, with their passwords (seeded by `scripts/seed-console-users.ts` and `scripts/seed-refund-demo.ts`), and a table of the demo orders and the rule each one shows. These accounts exist only on the demo deployment, whose team budgets are capped; they are never the production `ADMIN_TOKEN`, and their passwords are changed after the evaluation.
 3. **Feature status**: one row per M1–M8, G1–G3 and bonus, with where to see it.
 4. **Load test results** (§17): the table, the environment and the command to run it.

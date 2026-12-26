@@ -37,6 +37,7 @@ beforeEach(() => {
   });
   gw.resetResilience();
   embedder.failWith = undefined;
+  embedder.delayMs = 0;
   embedder.calls.length = 0;
 });
 
@@ -377,5 +378,53 @@ describe('embedding cost and the topic check (§7.3, §8.3)', () => {
     const { key } = team([], {}, ['weapons']);
     await chat(key, 'Is the store at +91 98765 43210 open late on weekends?');
     expect(embedder.texts.join(' ')).not.toContain('98765');
+  });
+});
+
+describe('gateway overhead excludes embedding time (G2, §17)', () => {
+  // An embedding call is a provider call (Gemini), like the chat call: the
+  // gateway's own time leaves both out. Without this, the semantic cache
+  // and the meaning-based topic check (~500 ms on the free tier) showed up
+  // as gateway overhead on the dashboard.
+  const EMBED_MS = 250;
+  const own = (trace: Awaited<ReturnType<typeof chat>>['trace']) => {
+    expect(trace.timings.embed).toBeGreaterThanOrEqual(EMBED_MS - 5);
+    expect(trace.overheadMs).toBeDefined();
+    return trace.overheadMs!;
+  };
+
+  it('a miss, as JSON and streamed', async () => {
+    const { key } = team();
+    embedder.delayMs = EMBED_MS;
+    const json = await chat(key, Q);
+    expect(json.res.headers.get('x-tomato-cache')).toBe('miss');
+    expect(own(json.trace)).toBeLessThan(EMBED_MS);
+
+    const streamed = await chat(key, 'Do you deliver on public holidays?', { stream: true });
+    expect(streamed.res.headers.get('x-tomato-cache')).toBe('miss');
+    expect(own(streamed.trace)).toBeLessThan(EMBED_MS);
+  });
+
+  it('a semantic hit, as JSON and streamed', async () => {
+    const { key } = team();
+    const asked = 'Until what time do you deliver orders on weekdays?';
+    embedder.set(Q, axis(0)).set(asked, near(0, 0.97));
+    await chat(key, Q);
+    embedder.delayMs = EMBED_MS;
+    const json = await chat(key, asked);
+    expect(json.res.headers.get('x-tomato-cache-layer')).toBe('semantic');
+    expect(own(json.trace)).toBeLessThan(EMBED_MS);
+
+    const streamed = await chat(key, asked, { stream: true });
+    expect(streamed.res.headers.get('x-tomato-cache')).toBe('hit');
+    expect(own(streamed.trace)).toBeLessThan(EMBED_MS);
+  });
+
+  it('the meaning-based topic check', async () => {
+    const { key } = team([], {}, ['weapons']);
+    embedder.delayMs = EMBED_MS;
+    const res = await chat(key, 'What time does the store open on Sunday?');
+    expect(res.res.status).toBe(200);
+    expect(own(res.trace)).toBeLessThan(EMBED_MS);
   });
 });

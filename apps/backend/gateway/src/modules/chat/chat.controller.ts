@@ -207,7 +207,7 @@ export class ChatController {
           ...(checked && { 'x-tomato-schema': checked.result }),
         })
         .json(completion);
-      ctx.timings.overhead = ctx.elapsed() - (ctx.timings.provider ?? 0);
+      ctx.timings.overhead = gatewayOwnMs(ctx, ctx.elapsed(), ctx.timings.provider);
       this.offerShadow(req, upstream, served.spec, storePrompts, {
         content: choice?.message.content ?? null,
         toolCalls: (choice?.message.tool_calls ?? []).map((tc) => ({
@@ -252,7 +252,11 @@ export class ChatController {
         await send(restorer ? await restorer.transform(next.value) : next.value);
         if (ctx.timings.gateway_ttft === undefined) {
           ctx.timings.gateway_ttft = ctx.elapsed();
-          ctx.timings.overhead_ttft = ctx.timings.gateway_ttft - (ctx.timings.provider_ttft ?? 0);
+          ctx.timings.overhead_ttft = gatewayOwnMs(
+            ctx,
+            ctx.timings.gateway_ttft,
+            ctx.timings.provider_ttft,
+          );
         }
         if (writer.closed) break;
         next = await iterator.next();
@@ -358,7 +362,7 @@ export class ChatController {
 
     if (!body.stream) {
       res.set(headers).json(cachedCompletion(answer, call));
-      ctx.timings.overhead = ctx.elapsed();
+      ctx.timings.overhead = gatewayOwnMs(ctx, ctx.elapsed(), 0);
       return;
     }
     const writer = new SseWriter(res, { headers });
@@ -371,7 +375,7 @@ export class ChatController {
       await writer.send(chunk);
       if (ctx.timings.gateway_ttft === undefined) {
         ctx.timings.gateway_ttft = ctx.elapsed();
-        ctx.timings.overhead_ttft = ctx.timings.gateway_ttft;
+        ctx.timings.overhead_ttft = gatewayOwnMs(ctx, ctx.timings.gateway_ttft, 0);
       }
     }
     writer.done();
@@ -491,6 +495,16 @@ function visibleTokens(usage: Usage | undefined, content: string): number {
     return Buffer.byteLength(content, 'utf8');
   }
   return Math.max(0, completion - (usage?.completion_tokens_details?.reasoning_tokens ?? 0));
+}
+
+/**
+ * The gateway's own share of `elapsedMs` (G2, §17): what is left after the
+ * time spent waiting on providers. That is the chat call (`providerMs`)
+ * and every embedding call (`timings.embed`: the semantic cache and the
+ * meaning-based topic check), which are provider calls too.
+ */
+function gatewayOwnMs(ctx: RequestContext, elapsedMs: number, providerMs: number | undefined) {
+  return elapsedMs - (providerMs ?? 0) - (ctx.timings.embed ?? 0);
 }
 
 /** What the guardrails did, for the client: present only when PII was found. */
