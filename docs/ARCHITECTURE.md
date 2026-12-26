@@ -1594,7 +1594,7 @@ The two write tools stay available locally (stdio), where the person running the
 | Item from the brief | How we verify it | When |
 |---|---|---|
 | Repo is **public**, created after the brief unlocked | GitHub repo settings; creation date visible on the repo | Before the first push (done) |
-| **Commits across all days** | `git log --format='%ad %s' --date=short` shows commits on every working day (22 and 23 Dec). One commit per phase, each a working state | After every phase |
+| **Commits across all days** | `git log --format='%ad %s' --date=short` shows commits on every day from 22 to 26 Dec: the build on 22–23 Dec, then deployment and fixes found on the live server. Each commit is a working state | After every phase |
 | **No secrets** in the repo **or its history** | `.env` git-ignored (only `.env.example` tracked); CI gitleaks job scans each push's commits; a full-history gitleaks scan before submitting; manual scan of tracked files for the real key values before submitting; recorded fixtures contain no keys (checked). If a secret ever lands in a commit: **rotate the key first**, then rewrite history. Full-history scan (23 Dec): one finding, a made-up UUID in an early test file (`usage-events.test.ts`, commit `2ac6aaf`), not a secret; the current file no longer matches the pattern, so history was not rewritten | Every push (CI) + final check |
 | **Live link works in an incognito window** | Final run in a private window, logged out, no cache: admin UI login with each test login, refund chat end to end, the README's `curl` examples against the live URL, valid HTTPS certificate, the eval hooks reachable | Phase 5 (first deploy) and Phase 14 (final) |
 | **README.md**: setup, `.env.example`, test logins, feature status, AI usage log | Outline in §25; every command in it is run from a fresh clone before submitting | Phase 14 |
@@ -1632,24 +1632,16 @@ Each row is a decision explained in more detail elsewhere; this table collects t
 
 ## 25. README outline
 
-The README is written for someone seeing the project for the first time, in this order:
+The README is written for someone seeing the project for the first time. It opens with the live links and a "start here" list for evaluators, then:
 
-1. **What it is**: two sentences, plus the live links (gateway URL, admin UI, refund chat).
-2. **Evaluator quick start**: copy-paste `curl` commands for `POST /api/eval/team`, a streamed `"model": "auto"` call, a tool call, and `X-Tomato-Chaos: fail-provider=groq`, each with its expected output.
-3. **Test logins** (seeded by `infra/seeds`, demo deployment only):
-
-   | Role | Login | Can do |
-   |---|---|---|
-   | Platform admin | `admin@tomato.demo` | Everything: all teams, pricing, providers |
-   | Team owner | `owner@checkout.tomato.demo` | Manage team *checkout*: keys, budgets, policies, prompts |
-   | Team viewer | `viewer@checkout.tomato.demo` | Read-only dashboard and traces for *checkout* |
-   | Refund chat customers | `asha@demo.tomato`, `ravi@demo.tomato` (password `REFUND_DEMO_PASSWORD`, default `tomato-demo`) | Chat about their own orders only (others are "not found") |
-
-   Demo passwords are listed in the README; they exist only on the demo deployment, whose team budgets are capped so they can't spend real quota. They are never the production `ADMIN_TOKEN`, and they're rotated after evaluation.
-4. **Local setup**: prerequisites (Node 24, pnpm, Docker), then `cp .env.example .env` → `pnpm install` → `pnpm infra:up` → `pnpm db:migrate` → seed → `pnpm dev:*`. A table explains every variable in `.env.example`.
-5. **Feature status**: one row per M1–M8, G1–G3 and bonus: ✅ done / 🟡 partial / ❌ not done, plus the test or screen that proves it. Partial items say what is missing.
-6. **Load test results** (§17): the table, environment and reproduction command.
-7. **Architecture**: a short summary that links to this document.
-8. **AI usage log**: which AI tools were used and for what (design discussion, code generation, test writing); how output was verified (live provider probes, recorded fixtures, tests, manual review of every module); and concrete cases where AI output was wrong and caught. Examples: TypeScript 7 lacks the compiler API that typescript-eslint needs; Gemini appeared not to send `[DONE]` until the raw bytes were checked; an early claim that PII-token answers could be cached, later corrected.
-9. **Connect an AI assistant (MCP)**: the `claude mcp add` command, the Claude Desktop config, the MCP Inspector, and three questions to try (§18).
-10. **Known limitations**: links to §22.
+1. **Try it**: copy-paste `curl` commands against the live server, each with its expected output: a health check, `POST /api/eval/team`, a plain call, streaming, a tool call, the official OpenAI SDK (Python and Node), `X-Tomato-Chaos`, a blocked topic, PII redaction, a JSON schema, the semantic cache, the rate limit and shadow traffic. It ends with **Behaviour that is intended**: what can look like a bug while testing, and why it isn't.
+2. **Test logins**: the console logins (admin, owner, viewer) and the refund-chat customers, with their passwords (seeded by `scripts/seed-console-users.ts` and `scripts/seed-refund-demo.ts`), and a table of the demo orders and the rule each one shows. These accounts exist only on the demo deployment, whose team budgets are capped; they are never the production `ADMIN_TOKEN`, and their passwords are changed after the evaluation.
+3. **Feature status**: one row per M1–M8, G1–G3 and bonus, with where to see it.
+4. **Load test results** (§17): the table, the environment and the command to run it.
+5. **How it works**: a diagram and a short summary that links to this document.
+6. **Run it locally**: prerequisites, `cp .env.example .env`, the variables to fill in, install, migrate, seed, and one command per service.
+7. **Deployment**: the server, the deploy command, updating, rolling back and the cost.
+8. **Connect an AI assistant (MCP)**: the live token, a `curl` check, Claude Code and Claude Desktop (§18).
+9. **Tests and CI**.
+10. **Known limitations and future scope**: links to §22.
+11. **AI usage log**: the tool, how its output was checked, and the cases where it was wrong and was caught.

@@ -22,7 +22,7 @@ The full design, with the reasons behind every decision, is in **[docs/ARCHITECT
 
 **Evaluating this project? Start here:**
 
-1. **[§1 Try it](#1-try-it-in-2-minutes):** copy-paste commands against the live server for every feature: failover, streaming, tools, limits, PII, cache, schemas and shadow traffic. The commands need only `curl` and `python3`.
+1. **[§1 Try it](#1-try-it-about-10-minutes):** copy-paste commands against the live server for every feature: failover, streaming, tools, limits, PII, cache, schemas and shadow traffic. The commands need only `curl` and `python3`.
 2. **[§2 Test logins](#2-test-logins):** sign in to the admin console and the refund chat. All passwords are there.
 3. **[§3 Feature status](#3-feature-status):** each requirement (M1–M8, G1–G3, bonuses) and where to see it.
 4. **[Behaviour that is intended](#behaviour-that-is-intended):** read it if something looks wrong. For example, a `429 providers_rate_limited` means the free-tier quota is used up for a minute.
@@ -32,7 +32,7 @@ The full design, with the reasons behind every decision, is in **[docs/ARCHITECT
 
 ## Contents
 
-1. [Try it in 2 minutes](#1-try-it-in-2-minutes)
+1. [Try it (about 10 minutes)](#1-try-it-about-10-minutes)
 2. [Test logins](#2-test-logins)
 3. [Feature status](#3-feature-status)
 4. [Load test results (G2)](#4-load-test-results-g2)
@@ -46,7 +46,7 @@ The full design, with the reasons behind every decision, is in **[docs/ARCHITECT
 
 ---
 
-## 1. Try it in 2 minutes
+## 1. Try it (about 10 minutes)
 
 Every command runs against the live server, so you can paste them as they are, in one terminal and in order (later steps use `$BASE` and `$KEY` from step 1). You need only `curl` and `python3`. Nothing needs installing, and there is no sign-up.
 
@@ -69,6 +69,58 @@ echo ${#KEY}   # 51: the key is set
 ```
 
 Every field is optional, and each call creates a new team with its own key. The key is shown only once: the platform stores a hash of it.
+
+#### Using your key
+
+The command above saves the key in `$KEY`. To see the full response instead:
+
+```bash
+curl -si $BASE/api/eval/team -H 'Content-Type: application/json' -d '{"rpm":20,"budget_inr":50}'
+# HTTP/2 201
+# x-tomato-team-id: 01a2b1e2-…          the new team's id
+# {"api_key":"tk_live_…"}
+echo $KEY                               # the key saved in step 1
+```
+
+**In a new terminal**, set both variables again. You can reuse a key you already have:
+
+```bash
+BASE=https://tomato.13.204.197.11.sslip.io
+KEY=tk_live_…                           # paste your key
+```
+
+**Every call** sends the key as `Authorization: Bearer $KEY`, with a standard OpenAI chat body: `model`, `messages` (`system`, `user`, `assistant` and `tool` roles), and optional `temperature`, `max_tokens`, `stream`, `tools` and `response_format`. A missing or wrong key gets `401 invalid_api_key`.
+
+**List the models**, then call one by name instead of `auto`:
+
+```bash
+curl -s $BASE/v1/models -H "Authorization: Bearer $KEY"
+# auto, openai/gpt-oss-20b, openai/gpt-oss-120b, qwen/qwen3.8-27b,
+# gemini-3.1-flash-lite, gemini-3.5-flash-lite, gemini-3.6-flash
+
+curl -s $BASE/v1/chat/completions -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d '{
+  "model":"gemini-3.1-flash-lite", "max_tokens":100, "temperature":0.2,
+  "messages":[{"role":"system","content":"You are a helpful assistant. Answer in one sentence."},
+              {"role":"user","content":"What does an LLM gateway do?"}]}'
+# "model":"gemini-3.1-flash-lite", the answer, and "usage":{"prompt_tokens":21,"completion_tokens":41,...}
+```
+
+A named model answers if its provider is healthy, and otherwise falls back to another. An unknown name is treated like `auto`.
+
+**What a new team starts with:**
+
+| Setting        | Default                                                                                                           | Change it with                  |
+| -------------- | ----------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| Rate limit     | 60 requests a minute on the key                                                                                   | `rpm` in the request            |
+| Budget         | No limit. `budget_inr` sets a **monthly** ₹ budget                                                                | `budget_inr` in the request     |
+| Blocked topics | None                                                                                                              | `blocked_topics` in the request |
+| Routing        | The platform default: **cheapest** first, between `gemini-3.1-flash-lite` and `openai/gpt-oss-20b`, with failover | Console → team → Routing        |
+| Semantic cache | **On** for every route (similarity 0.95, kept 1 hour). Teams made in the console start with it off                | Console → team → Cache          |
+| PII            | Phone, email, Aadhaar and PAN are swapped for tokens before the provider, and put back in the answer              | Console → team → Guardrails     |
+| Trace previews | On. Text is kept for errors, fallbacks, slow requests and 10% of the rest                                         | Console → team → Guardrails     |
+| Shadow traffic | Off until you pick a candidate (step 12)                                                                          | Console → team → Routing        |
+
+The team appears in the console's **Teams** list named `eval-…`, under the id from `x-tomato-team-id`.
 
 **2. Make a normal call.** `"model": "auto"` lets the team's routing policy pick the model:
 
