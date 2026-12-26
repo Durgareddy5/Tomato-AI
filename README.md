@@ -20,6 +20,14 @@ A refund agent shows it working end to end.
 
 The full design, with the reasons behind every decision, is in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**. This README is the short version.
 
+**Evaluating this project? Start here:**
+
+1. **[§1 Try it](#1-try-it-in-2-minutes):** copy-paste commands against the live server for every feature: failover, streaming, tools, limits, PII, cache, schemas and shadow traffic. The commands need only `curl` and `python3`.
+2. **[§2 Test logins](#2-test-logins):** sign in to the admin console and the refund chat. All passwords are there.
+3. **[§3 Feature status](#3-feature-status):** each requirement (M1–M8, G1–G3, bonuses) and where to see it.
+4. **[Behaviour that is intended](#behaviour-that-is-intended):** read it if something looks wrong. For example, a `429 providers_rate_limited` means the free-tier quota is used up for a minute.
+5. **[§8 MCP](#8-connect-an-ai-assistant-mcp):** the token and the setup for Claude.
+
 ---
 
 ## Contents
@@ -40,25 +48,48 @@ The full design, with the reasons behind every decision, is in **[docs/ARCHITECT
 
 ## 1. Try it in 2 minutes
 
-Every command runs against the live server, so you can paste them as they are.
+Every command runs against the live server, so you can paste them as they are, in one terminal and in order (later steps use `$BASE` and `$KEY` from step 1). You need only `curl` and `python3`. Nothing needs installing, and there is no sign-up.
+
+**0. Check that it's up:**
+
+```bash
+BASE=https://tomato.13.204.197.11.sslip.io
+curl -s $BASE/api/eval/providers                                          # {"providers":["gemini","groq"]}
+curl -s -o /dev/null -w '%{http_code} console\n' $BASE/admin/            # 200
+curl -s -o /dev/null -w '%{http_code} refund chat\n' https://chat.13.204.197.11.sslip.io/  # 200
+```
 
 **1. Create a test team.** You get back an API key with your limits:
 
 ```bash
-BASE=https://tomato.13.204.197.11.sslip.io
 KEY=$(curl -s $BASE/api/eval/team -H 'Content-Type: application/json' \
   -d '{"rpm":20,"budget_inr":50,"blocked_topics":["cryptocurrency"]}' \
   | python3 -c 'import sys,json;print(json.load(sys.stdin)["api_key"])')
+echo ${#KEY}   # 51: the key is set
 ```
+
+Every field is optional, and each call creates a new team with its own key. The key is shown only once: the platform stores a hash of it.
 
 **2. Make a normal call.** `"model": "auto"` lets the team's routing policy pick the model:
 
 ```bash
-curl -s $BASE/v1/chat/completions -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+curl -si $BASE/v1/chat/completions -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
   -d '{"model":"auto","messages":[{"role":"user","content":"Say hello in 3 words"}]}'
 ```
 
-The response headers show what happened: `X-Tomato-Provider`, `X-Tomato-Model`, `X-Tomato-Attempts`, `X-Tomato-Fallback`, `X-Tomato-Cache` and `X-Tomato-Budget-Remaining-Inr`. Add `-i` to the command to see them.
+The response headers show what happened:
+
+| Header                                                       | Example                      | Meaning                                          |
+| ------------------------------------------------------------ | ---------------------------- | ------------------------------------------------ |
+| `X-Tomato-Provider`, `X-Tomato-Model`                        | `groq`, `openai/gpt-oss-20b` | Who actually answered                            |
+| `X-Tomato-Attempts`                                          | `groq/openai/gpt-oss-20b=ok` | Every provider tried, in order, with its outcome |
+| `X-Tomato-Fallback`                                          | `false`                      | Whether a provider failed and another answered   |
+| `X-Tomato-Cache`                                             | `miss`, `hit`, `bypass`      | The semantic cache's decision                    |
+| `X-Tomato-Budget-Remaining-Inr`                              | `50.000000`                  | The team's ₹ budget left this period             |
+| `X-Tomato-Request-Id`                                        | `req_01a2…`                  | The request's trace id                           |
+| `X-Tomato-PII`, `X-Tomato-Schema`, `X-Tomato-Dropped-Params` | `tokens`, `valid`, `seed`    | Shown when those features act (steps 8 and 9)    |
+
+**To see the trace of any request:** sign in to the console (§2), open **Traces**, and paste the `req_…` id into the search box. It opens the timeline of that request: every stage, every provider attempt, tokens, ₹ and latency.
 
 **3. Stream the answer.** It arrives chunk by chunk, as Server-Sent Events:
 
@@ -79,7 +110,37 @@ curl -s $BASE/v1/chat/completions -H "Authorization: Bearer $KEY" -H 'Content-Ty
 
 The answer has `finish_reason: "tool_calls"` and a `get_weather` call with `{"city":"Mumbai"}`.
 
-**5. Break a provider on purpose (chaos header).** The request still succeeds through the other provider:
+**5. Use the official OpenAI SDK.** Only the base URL and the key change. Python (`pip install openai`, save as `demo.py`, run `python3 demo.py`):
+
+```python
+import os
+from openai import OpenAI
+
+client = OpenAI(base_url="https://tomato.13.204.197.11.sslip.io/v1", api_key=os.environ["KEY"])
+r = client.chat.completions.create(model="auto", messages=[{"role": "user", "content": "Say hello in 3 words"}])
+print(r.model, r.choices[0].message.content)
+```
+
+Node (`npm install openai`, save as `demo.mjs`, run `node demo.mjs`), with streaming:
+
+```js
+import OpenAI from 'openai';
+
+const client = new OpenAI({
+  baseURL: 'https://tomato.13.204.197.11.sslip.io/v1',
+  apiKey: process.env.KEY,
+});
+const stream = await client.chat.completions.create({
+  model: 'auto',
+  stream: true,
+  messages: [{ role: 'user', content: 'Count from 1 to 5' }],
+});
+for await (const chunk of stream) process.stdout.write(chunk.choices[0]?.delta?.content ?? '');
+```
+
+Run `export KEY` first, so the SDK can read the key from step 1.
+
+**6. Break a provider on purpose (chaos header).** The request still succeeds through the other provider:
 
 ```bash
 curl -si $BASE/v1/chat/completions -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
@@ -92,7 +153,7 @@ curl -si $BASE/v1/chat/completions -H "Authorization: Bearer $KEY" -H 'Content-T
 
 The provider names that `fail-provider=` accepts are listed at `GET $BASE/api/eval/providers`, which returns `{"providers":["gemini","groq"]}`.
 
-**6. Send a blocked topic:**
+**7. Send a blocked topic:**
 
 ```bash
 curl -s $BASE/v1/chat/completions -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
@@ -100,9 +161,60 @@ curl -s $BASE/v1/chat/completions -H "Authorization: Bearer $KEY" -H 'Content-Ty
 # {"error":{..., "code":"content_policy_violation"}}
 ```
 
-**7. Hit the rate limit.** Create a team with `"rpm":5`. Its 6th request inside one minute gets a **429** with `Retry-After`.
+**8. Redact PII.** The provider never sees the phone number:
 
-**8. Try shadow traffic (G3).** It needs the admin console (§2):
+```bash
+curl -si $BASE/v1/chat/completions -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -H 'X-Tomato-Chaos: fail-provider=groq' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"My phone number is 9876543210. Write one short sentence telling me we will call me back on that number."}]}' \
+  | grep -i '^x-tomato-\(pii\|request-id\)'
+# x-tomato-pii: tokens
+```
+
+`tokens` means the number was swapped for a token such as `[PHONE_0afc1cf9f4]` before the call. If the answer repeats it, the real number is put back for you. Open the request id in **Traces**: the preview shows only the token.
+
+The chaos header is there only to force a fallback: previews are sampled, and a fallback always keeps its preview (see _Behaviour that is intended_ below). Phone numbers, emails, Aadhaar and PAN are all detected.
+
+**9. Ask for JSON that matches a schema.** The gateway checks the answer, and retries once with a repair prompt if it doesn't match:
+
+```bash
+curl -si $BASE/v1/chat/completions -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d '{
+  "model":"auto",
+  "messages":[{"role":"user","content":"Give the capital of France as JSON."}],
+  "response_format":{"type":"json_schema","json_schema":{"name":"capital","schema":{"type":"object",
+    "properties":{"country":{"type":"string"},"capital":{"type":"string"}},"required":["country","capital"]}}}}' \
+  | grep -i '^x-tomato-schema\|"content"'
+# x-tomato-schema: valid
+```
+
+**10. Hit the semantic cache.** Send the same question twice, then reworded:
+
+```bash
+for q in "What is the capital of France?" "What is the capital of France?" "Which city is the capital of France?"; do
+  curl -s -D - -o /dev/null $BASE/v1/chat/completions -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+    -d "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"$q\"}]}" | grep -i '^x-tomato-cache' | tr -d '\r' | tr '\n' ' '
+  echo "<- $q"
+done
+# x-tomato-cache: miss <- What is the capital of France?
+# x-tomato-cache: hit x-tomato-cache-layer: exact <- What is the capital of France?
+# x-tomato-cache: hit x-tomato-cache-layer: semantic x-tomato-cache-similarity: 0.9823 <- Which city is the capital of France?
+```
+
+A personal question such as _"What is my order status?"_ always answers `bypass`: it is never cached.
+
+**11. Hit the rate limit.** A new team with 5 requests a minute; the 6th gets a **429** with `Retry-After`:
+
+```bash
+K5=$(curl -s $BASE/api/eval/team -H 'Content-Type: application/json' -d '{"rpm":5}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["api_key"])')
+for i in 1 2 3 4 5 6; do
+  curl -s -o /dev/null -w "$i %{http_code}\n" $BASE/v1/chat/completions -H "Authorization: Bearer $K5" \
+    -H 'Content-Type: application/json' -d '{"model":"auto","messages":[{"role":"user","content":"hi"}]}'
+done
+# 1 200 … 5 200, then 6 429
+```
+
+**12. Try shadow traffic (G3).** It needs the admin console (§2):
 
 1. Sign in as the platform admin, open **Teams**, then the team whose key you are using. A trace in **Traces** shows which team a request belongs to.
 2. In the **Routing** tab, edit the default policy: pick a **shadow candidate**, a model the policy doesn't already serve with, set the sample to **100%**, and save.
@@ -144,18 +256,35 @@ These can look like bugs while testing. Each one is deliberate:
 
 These accounts exist only on this demo deployment. Their team budgets are capped, so they can't spend real money.
 
-| Who                          | Login                                  | Password                  | What they can do                                               |
-| ---------------------------- | -------------------------------------- | ------------------------- | -------------------------------------------------------------- |
-| Platform admin               | `admin@tomato.demo`                    | `<CONSOLE_DEMO_PASSWORD>` | Everything: all teams, prices, providers, audit                |
-| Team owner                   | `owner@checkout.tomato.demo`           | `<CONSOLE_DEMO_PASSWORD>` | Manage the _checkout_ team: keys, budgets, routing, prompts    |
-| Team viewer                  | `viewer@checkout.tomato.demo`          | `<CONSOLE_DEMO_PASSWORD>` | See the _checkout_ team's dashboard and traces; change nothing |
-| Shop customers (refund chat) | `asha@demo.tomato`, `ravi@demo.tomato` | `<REFUND_DEMO_PASSWORD>`  | Chat about their own orders only                               |
+| Who                          | Login                                  | Password              | What they can do                                               |
+| ---------------------------- | -------------------------------------- | --------------------- | -------------------------------------------------------------- |
+| Platform admin               | `admin@tomato.demo`                    | `Tomato-Console-2026` | Everything: all teams, prices, providers, audit                |
+| Team owner                   | `owner@checkout.tomato.demo`           | `Tomato-Console-2026` | Manage the _checkout_ team: keys, budgets, routing, prompts    |
+| Team viewer                  | `viewer@checkout.tomato.demo`          | `Tomato-Console-2026` | See the _checkout_ team's dashboard and traces; change nothing |
+| Shop customers (refund chat) | `asha@demo.tomato`, `ravi@demo.tomato` | `Tomato-Shop-2026`    | Chat about their own orders only                               |
 
-**Things to try:**
+**In the refund chat**, sign in as Asha and ask, for example, _"Please refund order TMT-20001"_. Each of her orders shows a different rule:
 
-- **In the refund chat:** sign in as Asha and ask _"I want a refund for my latest order"_. The agent looks up the order, checks the refund rules and answers. Then ask about an order that isn't hers: the agent says it can't find it.
-- **In the console:** open **Conversations** to see that chat as a timeline, every model call and tool call included.
-- **Also in the console:** Overview (latency, errors, spend by team), Traces, Teams (keys, budgets, routing, guardrails, cache, shadow), Prompts (versions, compare, promote), Evaluations, Providers (live health), Audit, and **⌘K** to search.
+| Order       | Item               | Ask for a refund, and the agent…                                     |
+| ----------- | ------------------ | -------------------------------------------------------------------- |
+| `TMT-20001` | Wireless mouse     | refunds ₹449 and emails a confirmation (delivered 2 days ago)        |
+| `TMT-20002` | Cotton kurta       | refuses: delivered 40 days ago, past the 30-day window               |
+| `TMT-20003` | Steel water bottle | says it was already refunded                                         |
+| `TMT-20004` | Smartphone         | hands it to a person: ₹25,000 is above the ₹5,000 auto-approve limit |
+| `TMT-20005` | Desk lamp          | cancels and refunds it: not delivered yet                            |
+| `TMT-20006` | Clearance sneakers | refuses: final sale                                                  |
+| `TMT-30001` | (Ravi's order)     | says it can't find it: Asha can see only her own orders              |
+
+Signed in as Ravi, `TMT-30001` goes to a person instead: he has had 3 refunds in the last 90 days.
+
+Things to notice:
+
+- **The agent acts only on a clear request.** _"I'd like help with order TMT-20001"_ gets a question back, not a refund, because refunds can't be undone.
+- **Every step is shown under the answer** ("Looked up the order", "Checked the refund policy"), with the trace id.
+- **The demo is shared.** If someone already refunded an order, it answers "already refunded". Use **New chat** for a fresh conversation.
+
+**In the console**, open **Conversations** to see that chat as a timeline, every model call and tool call included.
+**Also in the console:** Overview (latency, errors, spend by team), Traces, Teams (keys, budgets, routing, guardrails, cache, shadow), Prompts (versions, compare, promote), Evaluations, Providers (live health), Audit, and **⌘K** to search.
 
 ---
 
@@ -337,14 +466,58 @@ The MCP server lets an assistant such as Claude answer questions about the platf
 
 The live endpoint is **read-only**. It has 9 tools that read teams, spend, traces, provider health, prompts and eval runs. The two tools that change things (`run_eval`, `promote_prompt`) exist only when you run the server locally.
 
-**Add the live server to Claude Code:**
+**The token for the live server:**
+
+```
+e999d437d8f45d339daf02661c516d402c4d6f204459e163c5f83b702e5d1024
+```
+
+Without it, the endpoint answers 401.
+
+**Check it with curl alone (no AI client needed):**
+
+```bash
+MCP_TOKEN=e999d437d8f45d339daf02661c516d402c4d6f204459e163c5f83b702e5d1024  # gitleaks:allow (a demo token, public on purpose)
+curl -s https://tomato.13.204.197.11.sslip.io/mcp -H "Authorization: Bearer $MCP_TOKEN" \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+  | sed -n 's/^data: //p' | python3 -c 'import sys,json;print([t["name"] for t in json.load(sys.stdin)["result"]["tools"]])'
+# ['list_teams', 'top_spending_teams', 'team_usage', 'provider_health', 'search_traces', 'get_trace', 'get_prompt', 'list_eval_runs', 'compare_eval_runs']
+```
+
+**Add it to Claude Code:**
 
 ```bash
 claude mcp add --transport http tomato https://tomato.13.204.197.11.sslip.io/mcp \
-  --header "Authorization: Bearer <MCP_HTTP_TOKEN>"
+  --header "Authorization: Bearer e999d437d8f45d339daf02661c516d402c4d6f204459e163c5f83b702e5d1024"
+claude mcp list   # tomato: https://tomato.13.204.197.11.sslip.io/mcp (HTTP) - ✔ Connected
 ```
 
-The token is shared with the submission, not in this repo. Without it, the endpoint answers 401.
+Then start a new `claude` session and ask _"Which team spent the most today?"_ or _"Is any provider unhealthy?"_. If you already have an MCP server named `tomato`, use another name, such as `tomato-live`.
+
+**Add it to Claude Desktop:** the app's _Add custom connector_ form can't send a bearer token, so use the config file instead. Open **Settings → Developer → Edit Config**, add this server under `mcpServers`, then quit and reopen the app:
+
+```json
+{
+  "mcpServers": {
+    "tomato": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-remote",
+        "https://tomato.13.204.197.11.sslip.io/mcp",
+        "--header",
+        "Authorization:${TOMATO_AUTH}"
+      ],
+      "env": {
+        "TOMATO_AUTH": "Bearer e999d437d8f45d339daf02661c516d402c4d6f204459e163c5f83b702e5d1024"
+      }
+    }
+  }
+}
+```
+
+claude.ai in the browser can't connect: its custom connectors need OAuth or no auth at all.
 
 **Run it locally** over stdio with all 11 tools: set `MCP_USER_EMAIL` and `MCP_USER_PASSWORD` in `.env` to a console login (the assistant then has exactly that person's roles), then run `pnpm dev:mcp-server`. Setup for Claude Desktop and the MCP Inspector is in [§18](docs/ARCHITECTURE.md#18-mcp-server-bonus).
 
@@ -358,7 +531,7 @@ REQUIRE_INTEGRATION=1 pnpm test          # + integration tests (needs pnpm infra
 pnpm lint && pnpm typecheck && pnpm format:check
 ```
 
-There are **1,273 tests** in 115 files, all passing. They cover:
+There are more than **1,270 tests** in 115 files, all passing. They cover:
 
 - **Unit:** the circuit breaker, error classification, budgets under concurrency, PII detectors, the cache guards, and the SSE parser.
 - **Integration:** against real Postgres and Redis.
