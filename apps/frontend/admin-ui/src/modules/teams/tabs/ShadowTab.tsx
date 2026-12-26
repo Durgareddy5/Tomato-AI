@@ -166,7 +166,7 @@ export function ShadowTab({ teamId }: { teamId: string }) {
           <Card className="overflow-hidden">
             <CardHeader
               title="Latest shadow calls"
-              description="The 50 most recent in this window."
+              description="The 50 most recent in this window. Each row is the candidate's result; the link opens the served request's trace (shadow calls have no trace of their own)."
             />
             <Table>
               <THead>
@@ -178,7 +178,7 @@ export function ShadowTab({ teamId }: { teamId: string }) {
                   <TH align="right">Agreement</TH>
                   <TH align="right">Latency</TH>
                   <TH align="right">Cost</TH>
-                  <TH>Request</TH>
+                  <TH>Served request</TH>
                 </tr>
               </THead>
               <tbody>
